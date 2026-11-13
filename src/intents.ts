@@ -113,7 +113,8 @@ export type SwapStatus = 'awaitingSignature' | 'submitted' | 'settled' | 'failed
 
 export interface CoSignable {
   id: string;
-  authorization: AuthorizationKind;
+  /** Absent, with `approval`, `debit` and `intent`, on a replay of a payment that is no longer awaiting its signature: it is read, never signed. */
+  authorization?: AuthorizationKind;
   approval: Approval | null;
   debit: Debit | null;
   intent: Intent | null;
@@ -203,7 +204,8 @@ export interface Swap extends CoSignable {
   sourceAccount: AccountKey | AccountId;
   destinationAccount: AccountKey | AccountId;
   quote: SwapQuote;
-  approval: Approval;
+  /** Absent on a replay of a swap that was already funded: read `GET /swaps/{id}` instead of confirming. */
+  approval: Approval | null;
 }
 
 export interface SwapPreview {

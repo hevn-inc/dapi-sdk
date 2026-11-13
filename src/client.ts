@@ -357,26 +357,40 @@ export class IntegratorAccount extends HevnAccount {
     return Hevn.isAccountId(account) ? (await this.accounts.sub(account)).address : this.smartWallet();
   }
 
-  /** A confirm that answers `submitted` with a `pollUrl` is read there until it settles; confirming again is refused once the signature is used. */
+  /**
+   * A confirm that answers `submitted` with a `pollUrl` is read there until it settles; confirming again is refused once
+   * the signature is used. A read that fails, or that still says `awaitingSignature` right after the confirm, is read
+   * again. At the deadline the receipt is returned as it stands, `submitted`: the payment was accepted and is still settling.
+   */
   private async readUntilSettled(receipt: Receipt, until: number): Promise<Receipt> {
     const path = receipt.pollUrl!.slice(receipt.pollUrl!.indexOf(API_SUFFIX) + API_SUFFIX.length);
-    const read = await pollUntil(
-      () => this.get<Receipt>(path),
-      (current) => current.status === 'settled' || current.status === 'failed',
-      { deadlineMs: Math.max(until - Date.now(), 1_000) },
-    );
-    return { ...receipt, status: read.status, transactionHash: read.transactionHash ?? receipt.transactionHash, failure: read.failure ?? null };
+    let delay = 1_000;
+    for (;;) {
+      try {
+        const read = await this.get<Receipt>(path);
+        if (read.status === 'settled' || read.status === 'failed') {
+          return { ...receipt, status: read.status, transactionHash: read.transactionHash ?? receipt.transactionHash, failure: read.failure ?? null };
+        }
+      } catch {
+        // A read that failed is read again; confirming again would be refused.
+      }
+      if (Date.now() > until) return receipt;
+      await sleep(delay);
+      delay = Math.min(delay * 2, 8_000);
+    }
   }
 
   async confirmUntilSettled(path: string, signature: string, options: { deadlineMs?: number } = {}): Promise<Receipt> {
     const until = Date.now() + (options.deadlineMs ?? 180_000);
     let delay = 1_000;
+    let accepted: Receipt | null = null;
     for (;;) {
       let reason = 'submitted';
       try {
         const receipt = await this.post<Receipt>(path, { signature, publicKey: this.hevn.key.publicKey });
         if (receipt.status !== 'submitted') return receipt;
         if (receipt.pollUrl) return await this.readUntilSettled(receipt, until);
+        accepted = receipt;
       } catch (error) {
         if (!(error instanceof HevnApiError)) {
           reason = (error as Error).message;
@@ -390,7 +404,10 @@ export class IntegratorAccount extends HevnAccount {
           throw error;
         }
       }
-      if (Date.now() > until) throw new Error(`${path} still ${reason}`);
+      if (Date.now() > until) {
+        if (accepted) return accepted;
+        throw new Error(`${path} still ${reason}`);
+      }
       await sleep(delay);
       delay = Math.min(delay * 2, 8_000);
     }
@@ -810,8 +827,9 @@ export class Banks {
     this.account = account;
   }
 
-  list<T = RailList>(): Promise<T> {
-    return this.account.get<T>('/banks');
+  /** Without `accountId`: every product and every virtual account of the client, those of its accounts included. With it: only the ones opened on that account. */
+  list<T = RailList>(query?: { accountId?: AccountId }): Promise<T> {
+    return this.account.get<T>('/banks', query);
   }
 
   open<T = Rail>(input: RailOpenInput, options: { idempotencyKey?: string } = {}): Promise<T> {

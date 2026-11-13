@@ -91,7 +91,12 @@ export function settled<Credit extends { status: SandboxCredit['status'] }>(cred
 export async function fundOwnWallet(hevn: Hevn, atLeast: number): Promise<void> {
   if ((await usdc(hevn.own)) >= atLeast * 1e6) return;
   const idempotencyKey = `e2e-own-${Date.now()}`; // one key, so a repeated 202 resumes the same credit
-  await settled(() => hevn.own.sandbox.deposit({ amount: '1.00', token: 'USDC' }, { idempotencyKey }));
+  try {
+    await settled(() => hevn.own.sandbox.deposit({ amount: '1.00', token: 'USDC' }, { idempotencyKey }));
+  } catch (error) {
+    // The faucet counts the sub accounts too: an account holding 1 USDC across them is not topped up.
+    if (!(error instanceof HevnApiError) || error.code !== 'sandbox_faucet_balance_too_high') throw error;
+  }
 }
 
 /** USDC on the account's main wallet, in micro-units. */

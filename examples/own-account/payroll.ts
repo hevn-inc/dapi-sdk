@@ -38,9 +38,12 @@ for (const contractor of contractors) {
     },
     address: contractor.address,
   });
+  // A bank payout names the virtual account it goes through: the bankId the contact's capabilities offer for your main wallet.
+  const { options = [] } = await employer.contacts.capabilities(contact.id, { amount });
+  const bankId = options.find((option) => option.available && option.bankId)?.bankId ?? undefined;
   // The key names the payment: re-running the same run after a crash replays it instead of paying twice.
   const { prepared, receipt } = await employer.payouts.send(
-    { contactId: contact.id, amount, paymentReference: `${runId} ${contractor.key}` },
+    { contactId: contact.id, amount, bankId, paymentReference: `${runId} ${contractor.key}` },
     { debit: { token: 'USDC', amount } },
     { idempotencyKey: `${runId}:${contractor.key}` },
   );

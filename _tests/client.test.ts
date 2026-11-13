@@ -439,6 +439,94 @@ describe('Hevn', () => {
     assert.deepEqual(calls[4]!.body, { sourceAccount: 'acc_sub1', destinationAccount: 'USDC', amount: '5.00', publicKey: key.publicKey });
   });
 
+  it('reads a submitted swap at its pollUrl until it settles, reading again after a failed or early read and never confirming twice', async () => {
+    const { calls, fetchImpl } = fakeApi({
+      ...loginHandlers(),
+      'GET /client/accounts/acc_sub1': () => ({ status: 200, body: subAccount() }),
+      'GET /client': () => ({ status: 200, body: { id: 'cl_self', status: 'ready', baseSmartWallet: SMART_WALLET } }),
+      'POST /swaps': () => ({ status: 201, body: moveSwap() }),
+      'POST /swaps/sw_1/confirm': [
+        () => ({ status: 200, body: { id: 'sw_1', status: 'submitted', transactionHash: '0xfeed', pollUrl: `${SANDBOX.apiUrl}/swaps/sw_1` } }),
+      ],
+      'GET /swaps/sw_1': [
+        () => ({ status: 502, body: { error: { code: 'internal_error' } } }),
+        () => ({ status: 200, body: { id: 'sw_1', status: 'awaitingSignature' } }),
+        () => ({ status: 200, body: { id: 'sw_1', status: 'settled', transactionHash: '0xfeed' } }),
+      ],
+    });
+    const { own } = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
+
+    const { receipt } = await own.swaps.send(
+      { sourceAccount: 'acc_sub1', destinationAccount: 'USDC', amount: '5.00' },
+      { debit: { token: 'USDC', amount: '5' } },
+    );
+
+    assert.deepEqual([receipt.status, receipt.transactionHash], ['settled', '0xfeed']);
+    assert.equal(calls.filter((call) => call.path.endsWith('/confirm')).length, 1);
+    assert.equal(calls.filter((call) => call.path === '/swaps/sw_1').length, 3);
+  });
+
+  it('answers a swap that is still settling at the deadline as submitted instead of failing', async () => {
+    const { calls, fetchImpl } = fakeApi({
+      ...loginHandlers(),
+      'GET /client/accounts/acc_sub1': () => ({ status: 200, body: subAccount() }),
+      'GET /client': () => ({ status: 200, body: { id: 'cl_self', status: 'ready', baseSmartWallet: SMART_WALLET } }),
+      'POST /swaps': () => ({ status: 201, body: moveSwap() }),
+      'POST /swaps/sw_1/confirm': [() => ({ status: 200, body: { id: 'sw_1', status: 'submitted', pollUrl: `${SANDBOX.apiUrl}/swaps/sw_1` } })],
+      'GET /swaps/sw_1': () => ({ status: 200, body: { id: 'sw_1', status: 'submitted' } }),
+    });
+    const { own } = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
+
+    const { receipt } = await own.swaps.send(
+      { sourceAccount: 'acc_sub1', destinationAccount: 'USDC', amount: '5.00' },
+      { debit: { token: 'USDC', amount: '5' } },
+      { deadlineMs: -1 },
+    );
+
+    assert.deepEqual([receipt.id, receipt.status], ['sw_1', 'submitted']);
+    assert.equal(calls.filter((call) => call.path.endsWith('/confirm')).length, 1);
+  });
+
+  it('does not confirm a replayed swap that was already funded and carries no approval', async () => {
+    const { calls, fetchImpl } = fakeApi({
+      ...loginHandlers(),
+      'GET /client/accounts/acc_sub1': () => ({ status: 200, body: subAccount() }),
+      'GET /client': () => ({ status: 200, body: { id: 'cl_self', status: 'ready', baseSmartWallet: SMART_WALLET } }),
+      'POST /swaps': () => ({ status: 200, body: moveSwap({ status: 'submitted', authorization: undefined, approval: null, debit: null }) }),
+    });
+    const { own } = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
+
+    const { prepared, receipt } = await own.swaps.send(
+      { sourceAccount: 'acc_sub1', destinationAccount: 'USDC', amount: '5.00' },
+      { debit: { token: 'USDC', amount: '5' } },
+      { idempotencyKey: 'mv-1' },
+    );
+
+    assert.deepEqual([prepared.authorization, prepared.approval, receipt.id, receipt.status], [undefined, null, 'sw_1', 'submitted']);
+    assert.equal(
+      calls.some((call) => call.path.endsWith('/confirm')),
+      false,
+    );
+  });
+
+  it('lists the virtual accounts opened on one account', async () => {
+    const { calls, fetchImpl } = fakeApi({
+      ...loginHandlers(),
+      'GET /banks?accountId=acc_sub1': () => ({ status: 200, body: { rails: [{ product: 'us', opened: true, accountId: 'acc_sub1', blockers: [] }] } }),
+      'GET /banks': () => ({ status: 200, body: { rails: [] } }),
+    });
+    const { own } = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
+
+    const scoped = await own.banks.list({ accountId: 'acc_sub1' });
+    await own.banks.list();
+
+    assert.equal(scoped.rails[0]!.accountId, 'acc_sub1');
+    assert.deepEqual(
+      calls.slice(-2).map((call) => call.path),
+      ['/banks?accountId=acc_sub1', '/banks'],
+    );
+  });
+
   it('never signs a move that pays another address, leaves another account, or is not a debit', async () => {
     const elsewhere = { ...moveSwap().debit!, address: RECIPIENT };
     const signedAsIntent = moveSwap({ authorization: 'intent', debit: null, intent: { digest: DIGEST, settles: 'message_signature' } });

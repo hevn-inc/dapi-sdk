@@ -114,6 +114,7 @@ export class IntentVerifier {
   coSign(prepared: CoSignable, expected: CoSignExpectation, windowMs: number): DecodedAuthorization<SecpSignRpc> {
     const decoded = AuthorizationPayload.secp256k1(this.approval(prepared.approval, windowMs));
     const allowed = expected.allow ?? (['debit', 'intent'] as const).filter((kind) => expected[kind] !== undefined);
+    if (!prepared.authorization) throw new IntentRefused('authorization_kind', 'The response carries nothing to authorize.');
     if (!allowed.includes(prepared.authorization)) {
       throw new IntentRefused('authorization_kind', `The approval authorizes a ${prepared.authorization}, which this payment did not expect.`, {
         authorization: prepared.authorization,

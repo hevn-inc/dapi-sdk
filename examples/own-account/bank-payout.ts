@@ -40,9 +40,16 @@ for (const option of capabilities.options ?? []) {
 }
 if (!capabilities.available) process.exit(2);
 
+// A payout to a bank contact names the bank account it goes through: the bankId of the option, a virtual account of your main wallet.
+const bankId = capabilities.options?.find((option) => option.available && option.bankId)?.bankId;
+if (!bankId) {
+  console.error('no active virtual account can pay this contact; open one with examples/common/virtual-account.ts own eu');
+  process.exit(2);
+}
+
 // One call quotes and books the payout from your own main wallet; the SDK checks the debit it echoes before signing.
 const { prepared, receipt } = await own.payouts.send(
-  { contactId: contact.id, amount, paymentReference: 'INV-2026-114' },
+  { contactId: contact.id, amount, bankId, paymentReference: 'INV-2026-114' },
   { debit: { token: 'USDC', amount } },
   { idempotencyKey: `bank-payout-${randomUUID()}` },
 );

@@ -21,6 +21,7 @@ import { micro, need, refusal, sandbox, session, setting, settled, usdc, usdcCha
 const env = sandbox();
 const LABEL = setting('E2E_SUB_LABEL') ?? 'e2e-sub';
 const MOVE = '0.10';
+const BANK_PAYOUT = '0.20';
 
 describe('sub accounts of the integrator account against the sandbox', { skip: typeof env === 'string' ? env : false, timeout: 1_800_000 }, () => {
   const sbx = env as Sandbox;
@@ -30,6 +31,8 @@ describe('sub accounts of the integrator account against the sandbox', { skip: t
   let a: SubAccount | undefined;
   let b: SubAccount | undefined;
   let contactId: string | undefined;
+  let bank: Rail | undefined;
+  let bankContactId: string | undefined;
 
   /** What the sub account holds, in micro-units. The read refreshes a balance older than a minute, so a change is waited for. */
   const held = async (accountId: AccountId) => micro((await own.accounts.get(accountId)).balance);
@@ -58,7 +61,7 @@ describe('sub accounts of the integrator account against the sandbox', { skip: t
   });
 
   after(async () => {
-    if (contactId) await own.contacts.remove(contactId).catch(() => undefined);
+    for (const id of [contactId, bankContactId]) if (id) await own.contacts.remove(id).catch(() => undefined);
     for (const account of [a, b]) {
       if (!account) continue;
       try {
@@ -110,17 +113,38 @@ describe('sub accounts of the integrator account against the sandbox', { skip: t
     );
   });
 
-  it('credits the sub account from the faucet by accountId', async (t) => {
+  // The faucet tops up only while the main wallet and the sub accounts together hold less than 1 USDC. Past that,
+  // which is the usual state after an earlier run swept its sub accounts, the sub account is funded by a move.
+  it('funds the sub account: from the faucet by accountId, or by a move once the account holds 1 USDC', async (t) => {
     if (!need(t, a, 'no sub account was opened') || !need(t, b, 'no sub account was opened')) return;
     const before = await heldSince(a.accountId, Date.now());
-    if (before >= 1e6) return t.skip('the sub account already holds 1 USDC or more, which the faucet refuses to top up');
     const idempotencyKey = `e2e-sub-faucet-${run}`;
-    const credit = await settled(() => own.sandbox.deposit({ amount: '0.50', accountId: a!.accountId }, { idempotencyKey }));
-
-    assert.deepEqual([credit.status, credit.token, credit.accountId], ['settled', 'USDC', a.accountId]);
-    assert.ok(credit.txHash, 'a settled faucet credit names its transfer');
+    try {
+      const credit = await settled(() => own.sandbox.deposit({ amount: '0.50', accountId: a!.accountId }, { idempotencyKey }));
+      assert.deepEqual([credit.status, credit.token, credit.accountId], ['settled', 'USDC', a.accountId]);
+      assert.ok(credit.txHash, 'a settled faucet credit names its transfer');
+      await assert.rejects(own.sandbox.deposit({ amount: '0.50', accountId: b.accountId }, { idempotencyKey }), refusal(409, 'idempotency_key_reused'));
+    } catch (error) {
+      if (!(error instanceof HevnApiError) || error.code !== 'sandbox_faucet_balance_too_high') throw error;
+      assert.equal(error.status, 409);
+      t.diagnostic('the faucet refused with 409 sandbox_faucet_balance_too_high: funding the sub account by a move from the main wallet');
+      const funded = await move('USDC', a.accountId, '0.50', 'fund');
+      assert.deepEqual([funded.prepared.authorization, funded.receipt.status], ['debit', 'settled']);
+    }
     assert.ok((await heldAtLeast(a.accountId, before + 500_000)) >= before + 500_000);
-    await assert.rejects(own.sandbox.deposit({ amount: '0.50', accountId: b.accountId }, { idempotencyKey }), refusal(409, 'idempotency_key_reused'));
+  });
+
+  // An integrator that filed no KYB application of its own reads `kyb.status: notStarted` even when verified, so the
+  // step goes by `verifiedAt`. The sandbox reviewer's approval sets it and opens the virtual accounts already requested.
+  it('has the integrator account itself verified, as the sandbox reviewer', async (t) => {
+    if ((await own.profile()).verifiedAt) return;
+    try {
+      await own.sandbox.kybStatus({ status: 'approved' });
+    } catch (error) {
+      if (!(error instanceof HevnApiError)) throw error;
+      return t.skip(`the integrator account is not verified and the sandbox reviewer answered ${error.status} ${error.code}`);
+    }
+    assert.ok((await own.profile()).verifiedAt, 'the approval verifies the account');
   });
 
   it('opens a virtual account on the sub account and takes an emulated bank deposit', async (t) => {
@@ -152,7 +176,94 @@ describe('sub accounts of the integrator account against the sandbox', { skip: t
     );
     assert.deepEqual([credit.status, credit.accountId], ['settled', accountId]);
     assert.ok(micro(credit.credited) > 0, 'the deposit delivers USDC');
+    assert.ok(credit.txHash, 'the credit names the transfer that delivered it to the address of the sub account');
     assert.ok((await heldAtLeast(accountId, before + micro(credit.credited))) >= before + micro(credit.credited));
+    const { items } = await own.transactions.list({ accountId, limit: 20 });
+    const row = items.find((seen) => seen.id === credit.transactionId);
+    assert.ok(row, `the deposit ${credit.transactionId} is a row of the sub account's ledger`);
+    assert.deepEqual([row.isIncome, row.accountId, row.remitter], [true, accountId, 'E2E Payer Inc']);
+    bank = opened;
+
+    // The list of one account: its own virtual accounts and nobody else's; none for a sub account that has none.
+    const ofAccount = (await own.banks.list({ accountId })).rails.filter((rail) => rail.id);
+    assert.ok(ofAccount.some((rail) => rail.id === opened.id));
+    assert.ok(ofAccount.every((rail) => rail.accountId === accountId));
+    const bare = await own.accounts.open({ label: `${LABEL}-c` });
+    assert.deepEqual(
+      (await own.banks.list({ accountId: bare.accountId })).rails.filter((rail) => rail.id),
+      [],
+    );
+  });
+
+  it('pays a bank contact from the sub account through its own virtual account, and has the bank side settled', async (t) => {
+    if (!need(t, a, 'no sub account was opened') || !need(t, bank?.id, 'the sub account has no active virtual account to pay through')) return;
+    const source = a;
+    const before = await held(source.accountId);
+    if (before < micro(BANK_PAYOUT)) return t.skip(`the sub account holds ${before / 1e6} USDC, less than the ${BANK_PAYOUT} to pay`);
+    const contact = await own.contacts.create({
+      name: 'Ardenne Fabrication SARL',
+      bank: {
+        method: 'sepa',
+        currency: 'EUR',
+        fields: { iban: 'FR7630006000011234567890189' },
+        holder: { type: 'business', businessName: 'Ardenne Fabrication SARL' },
+        bankName: 'BNP Paribas',
+      },
+      address: { country: 'FR', city: 'Lyon', streetAddress: '12 Rue Garibaldi', zip: '69006' },
+    });
+    bankContactId = contact.id;
+    const input = { contactId: contact.id, amount: BANK_PAYOUT, sourceAccount: source.accountId, paymentReference: `E2E ${run}` };
+    const expected = { debit: { token: 'USDC', amount: BANK_PAYOUT }, quote: { fromAmount: BANK_PAYOUT } };
+
+    await assert.rejects(own.payouts.send(input, expected), refusal(422, 'payout_bank_required'));
+    // A virtual account opened on the other sub account is not this account's: the sandbox activates it at once.
+    const elsewhere = b && (await own.banks.open({ product: 'us', accountId: b.accountId }));
+    const other =
+      elsewhere &&
+      (await pollUntil<Rail>(
+        () => own.banks.get('us', { accountId: b!.accountId }),
+        (rail) => rail.status !== 'preparing' || rail.blockers.length > 0,
+        { deadlineMs: 120_000, firstMs: 2_000 },
+      ));
+    if (other?.id && other.status === 'active') {
+      await assert.rejects(own.payouts.send({ ...input, bankId: other.id }, expected), refusal(409, 'payout_bank_mismatch'));
+    } else {
+      t.diagnostic(`no active virtual account on the other sub account (${other?.status ?? 'none'}): the 409 payout_bank_mismatch check did not run`);
+    }
+
+    const { prepared, receipt } = await own.payouts.send({ ...input, bankId: bank.id }, expected, { idempotencyKey: `e2e-sub-bank-payout-${run}` });
+    assert.deepEqual([prepared.authorization, prepared.kind], ['debit', 'fiat']);
+    assert.ok(HexCheck.same(prepared.debit?.sourceAddress, source.address), 'the operation is sent by the sub account');
+    assert.equal(prepared.debit?.amountAtomic, String(micro(BANK_PAYOUT)));
+    assert.notEqual(receipt.status, 'failed');
+
+    // The sandbox partner settles nothing on its own: until the signed debit is seen on chain the move answers payout_not_fundable.
+    const moved = await pollUntil(
+      async () => {
+        try {
+          return await own.sandbox.payoutStatus(prepared.id, { status: 'settled' });
+        } catch (error) {
+          if (error instanceof HevnApiError && error.code === 'payout_not_fundable') return null;
+          throw error;
+        }
+      },
+      (seen) => seen !== null,
+      { deadlineMs: 180_000, firstMs: 10_000, capMs: 20_000 },
+    );
+    assert.deepEqual([moved?.status, moved?.accountId], ['settled', source.accountId]);
+    const final = await own.payouts.get(prepared.id);
+    assert.deepEqual([final.status, final.failure ?? null], ['settled', null]);
+    const left = await pollUntil(
+      () => held(source.accountId),
+      (seen) => seen <= before - micro(BANK_PAYOUT),
+      { deadlineMs: 180_000, firstMs: 5_000, capMs: 15_000 },
+    );
+    assert.ok(left <= before - micro(BANK_PAYOUT), `the sub account still holds ${left / 1e6} USDC`);
+    const { items } = await own.transactions.list({ accountId: source.accountId, limit: 20 });
+    assert.ok(
+      items.some((seen) => !seen.isIncome && seen.id === (moved?.transactionId ?? final.transactionId)),
+      'the payout is an outgoing row of the sub account',
+    );
   });
 
   it('moves USDC from the sub account to the main wallet, back, and to the other sub account', async (t) => {
@@ -168,6 +279,12 @@ describe('sub accounts of the integrator account against the sandbox', { skip: t
     assert.deepEqual([out.prepared.authorization, out.receipt.status], ['debit', 'settled']);
     assert.ok(HexCheck.same(out.prepared.debit?.sourceAddress, a.address) && HexCheck.same(out.prepared.debit?.address, wallet));
     assert.equal(await usdcChange(own, walletBefore, Number(MOVE)), Number(MOVE));
+
+    // The same key again, once the move has left: the swap as it stands, with nothing to sign.
+    const replayed = await own.swaps.create({ sourceAccount: a.accountId, destinationAccount: 'USDC', amount: MOVE }, { idempotencyKey: `e2e-sub-out-${run}` });
+    assert.equal(replayed.id, out.prepared.id);
+    assert.ok(['submitted', 'settled'].includes(replayed.status), replayed.status);
+    assert.deepEqual([replayed.authorization ?? null, replayed.approval ?? null, replayed.debit ?? null], [null, null, null]);
 
     const back = await move('USDC', a.accountId, MOVE, 'in');
     assert.deepEqual([back.prepared.authorization, back.receipt.status], ['debit', 'settled']);

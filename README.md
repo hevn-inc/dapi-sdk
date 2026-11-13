@@ -199,7 +199,7 @@ the session, so there is nothing to look up.
 ```ts
 const { own } = hevn;
 const { prepared, receipt } = await own.payouts.send(
-  { contactId: 'ct_3K9…', amount: '5.00' },
+  { contactId: 'ct_3K9…', amount: '5.00' }, // a bank contact also takes bankId: options[].bankId of its capabilities
   { debit: { token: 'USDC', amount: '5.00', address: '0x8f3b…' } },
   { idempotencyKey: 'order-1187' },
 );
@@ -255,10 +255,12 @@ protected by co-signing answers `safe_mode_required`, and a sub account cannot b
 | `balance()`, `transactions.list({ accountId })`, `summary`, `export`     | One balance entry per sub account, carrying `accountId`; the ledger filtered to the account.                                                      |
 | `sandbox.deposit({ amount, accountId: 'acc_…' })`                        | Sandbox only: the faucet sends the token the sub account holds to its address.                                                                    |
 
-A bank payout from a sub account goes through a bank account opened on that sub account: pass its `bankId`, or
-the call answers `422 payout_bank_required`. A bank account of the main wallet or of another account answers
-`409 payout_bank_mismatch`, and so does a sub account's `bankId` on a payout from the main wallet. A payout from
-the main wallet without `bankId` lets HEVN pick by the recipient's currency; on-chain payouts and moves need none.
+A payout to a bank contact always names the bank account it goes through, whatever pays it: `bankId` is required
+for `USDC`, `EURC` and every `acc_` source (`FDIC_USD` alone is exempt), or the call answers
+`422 payout_bank_required`. From a sub account it is a bank account opened on that sub account
+(`banks.list({ accountId })`); from the main wallet it is `options[].bankId` of the contact's capabilities. A bank
+account opened on another account answers `409 payout_bank_mismatch`, an unknown or inactive one `400`. On-chain
+and email contacts and moves take no `bankId`.
 
 Your own account can also hold external accounts (`own.accounts.register`); a payout from one answers `wallet`, and
 `own.payouts.send` returns its checked `transfer` when you pass a `transfer` expectation.
@@ -294,7 +296,7 @@ These are the same calls on `hevn.own`, `hevn.connect.client(…)`, `hevn.extern
 | `kyb`          | `read()`, `submit(document)`, `complete()`                                                                                                |
 | `documents`    | `upload(…)`, `content(documentId, …)`                                                                                                     |
 | `contacts`     | `create`, `list`, `get`, `update`, `remove`, `capabilities(contactId, { amount })`                                                        |
-| `banks`        | `list()`, `open({ product, accountId? })`, `get(product, { accountId? })`, `rate(product)`: virtual accounts                              |
+| `banks`        | `list({ accountId? })`, `open({ product, accountId? })`, `get(product, { accountId? })`, `rate(product)`: virtual accounts                |
 | `payins`       | `create(…)`, `instructions(payinId)`, `get(payinId)`                                                                                      |
 | `payouts`      | `preview(rail, amount)`, `get(payoutId)`; booking differs per handle, as above                                                            |
 | `transactions` | `list`, `summary`, `get`, `sync`, `export(query, file)`                                                                                   |
@@ -396,6 +398,11 @@ Escrow actions are not debits: they sign an operation on the escrow contract tha
 - `already_funded`: success.
 - `funding_attempt_expired`, or `200 failed`: re-open with the **same** `Idempotency-Key` and verify
   the fresh approval again. `reopenAttempts` controls how many times (default 2).
+- `200 submitted` with a `pollUrl`: the signature is used, so the payment is read at `pollUrl` and never confirmed
+  again. A read that fails, or still says `awaitingSignature`, is read again. At `deadlineMs` the receipt is
+  returned as `submitted` (accepted and still settling) instead of failing: keep reading `swaps.get` / `payouts.get`.
+- A replay of a swap that was already funded answers `submitted`, `settled` or `failed` with no `approval`: `send`
+  returns it as it stands and confirms nothing.
 
 Escrow prepares the action again on `410 approval_expired` and `409 approval_consumed`. It then calls
 `sync` on the deal until the action leaves `signing` / `submitted`.
