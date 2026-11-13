@@ -1,19 +1,20 @@
 import { readFileSync } from 'node:fs';
 
-import { DeveloperKey, Hevn, pollUntil } from '../src/index.ts';
+import { DeveloperKey, Hevn, pollUntil } from '../../src/index.ts';
 
 const [clientId, phone = '+13125550142', papers = 'examples/papers/sample.pdf'] = process.argv.slice(2);
 if (!clientId) {
-  console.error('usage: node examples/onboard.ts <cl_…> [phone] [paper.pdf]');
+  console.error('usage: node examples/common/onboard.ts <cl_…> [phone] [paper.pdf]');
   process.exit(1);
 }
 
-const hevn = Hevn.connect({ key: DeveloperKey.fromEnv(), email: process.env.HEVN_EMAIL ?? '' });
-const client = hevn.actingAs(clientId);
-const { name } = await client.clients.current<{ name: string }>();
+const hevn = new Hevn({ key: DeveloperKey.fromEnv(), email: process.env.HEVN_EMAIL ?? '' });
+// KYB is the same for a client of either integration; hevn.clients.client() is the handle without a way of paying.
+const client = hevn.clients.client(clientId);
+const { name } = await client.profile<{ name: string }>();
 
 // Every bank rail checks the account phone, not the one inside the KYB document.
-await client.clients.update({ phone });
+await client.update({ phone });
 
 // One PDF stands in for every paper here; send the real certificate, register extract and so on.
 const content = readFileSync(papers).toString('base64');
@@ -30,7 +31,7 @@ const companyPapers = [
   'tax_identification_document',
 ];
 
-const readiness = await client.clients.submitKyb<{ ready: boolean; missing: string[] }>({
+const readiness = await client.kyb.submit<{ ready: boolean; missing: string[] }>({
   company: {
     legalName: name,
     country: 'US',
@@ -67,7 +68,7 @@ const readiness = await client.clients.submitKyb<{ ready: boolean; missing: stri
 console.log('kyb document ready', readiness.ready, readiness.missing.join(',') || '-');
 if (!readiness.ready) process.exit(2);
 
-const application = await client.clients.completeKyb<{ applicationId: string; status: string }>();
+const application = await client.kyb.complete<{ applicationId: string; status: string }>();
 console.log('kyb application', application.applicationId, application.status);
 
 // In production a HEVN reviewer decides, in minutes to days; in the sandbox you play the reviewer.
@@ -75,7 +76,7 @@ if (hevn.environment.name === 'sandbox' && application.status === 'pending') awa
 
 // There is no webhook: poll until the review is decided.
 const kyb = await pollUntil(
-  () => client.clients.kyb<{ status: string; application?: { comment?: string } }>(),
+  () => client.kyb.read<{ status: string; application?: { comment?: string } }>(),
   (seen) => seen.status !== 'pending',
 );
 console.log('kyb status', kyb.status, kyb.application?.comment ?? '');

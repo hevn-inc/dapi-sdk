@@ -9,20 +9,26 @@ import type {
   ChainList,
   Client,
   ClientAccount,
-  ClientAccountCreateInput,
   ClientBalance,
   ClientCreateInput,
   ClientId,
   CoSignable,
   ConnectSession,
-  ConnectSessionCreateInput,
+  ConnectSessionInput,
+  Contact,
+  ContactCapabilities,
   CoSignExpectation,
   EscrowActionInput,
   EscrowActionResult,
   EscrowCreateInput,
   EscrowDeal,
-  ExpectedIntent,
+  ExpectedQuote,
+  ExpectedTransfer,
+  ExternalAccountInput,
   Hex as HexString,
+  HolderPayout,
+  HolderPayoutInput,
+  LedgerSync,
   MoneyAmount,
   Page,
   Payin,
@@ -32,13 +38,19 @@ import type {
   PayoutCreateInput,
   PayoutPreview,
   PayoutRead,
+  PayoutStatus,
   Rail,
   RailList,
   RailOpenInput,
   RailRate,
   Rate,
   Receipt,
+  SandboxCredit,
+  SandboxDepositInput,
+  SandboxPayoutMove,
+  SandboxTreasury,
   SubAccount,
+  SubAccountInput,
   Swap,
   SwapCreateInput,
   SwapPreview,
@@ -46,6 +58,9 @@ import type {
   Tokens,
   Transaction,
   TransactionDetail,
+  TransactionSummary,
+  WalletPayout,
+  WalletPayoutInput,
   WalletTransfer,
 } from './intents.ts';
 import type { DeveloperKey } from './key.ts';
@@ -61,7 +76,10 @@ export interface HevnOptions {
   now?: () => number;
 }
 
-export type FlowExpectation = Omit<CoSignExpectation, 'intent'> & { intent?: ExpectedIntent | 'client' };
+export interface WalletExpectation {
+  transfer: ExpectedTransfer;
+  quote?: ExpectedQuote;
+}
 
 export interface FlowOptions {
   idempotencyKey?: string;
@@ -75,97 +93,21 @@ export interface Settlement<Prepared> {
   transfer?: WalletTransfer;
 }
 
+export interface WalletFunding {
+  payout: WalletPayout;
+  /** The transfer the customer's wallet sends. Absent once the payout has moved on. */
+  transfer?: WalletTransfer;
+}
+
 export class ReopenRequired extends Error {
   override name = 'ReopenRequired';
 }
 
-export class Hevn {
-  static readonly CONFIRM_AGAIN = new Set(['funding_in_progress', 'bundler_rejected', 'bundler_unavailable']);
-  static readonly REOPEN = new Set(['funding_attempt_expired']);
+/** The JSON verbs over one way of sending a request: as the integrator itself (`Hevn`) or for one account (`HevnAccount`). */
+export abstract class Api {
+  abstract readonly http: Http;
 
-  static isAccountId(account: unknown): account is AccountId {
-    return typeof account === 'string' && account.startsWith('acc_');
-  }
-
-  readonly clientId: ClientId | null;
-  readonly http: Http;
-  readonly session: Session;
-  readonly key: DeveloperKey;
-  readonly verifier: IntentVerifier;
-
-  readonly payouts: Payouts;
-  readonly swaps: Swaps;
-  readonly escrow: Escrow;
-  readonly clients: Clients;
-  readonly accounts: Accounts;
-  readonly connect: Connect;
-  readonly contacts: Contacts;
-  readonly banks: Banks;
-  readonly payins: Payins;
-  readonly transactions: Transactions;
-  readonly documents: Documents;
-  readonly catalog: Catalog;
-  readonly sandbox: Sandbox;
-
-  constructor(parts: { http: Http; session: Session; key: DeveloperKey; verifier: IntentVerifier }, clientId: ClientId | null = null) {
-    this.http = parts.http;
-    this.session = parts.session;
-    this.key = parts.key;
-    this.verifier = parts.verifier;
-    this.clientId = clientId;
-    this.payouts = new Payouts(this);
-    this.swaps = new Swaps(this);
-    this.escrow = new Escrow(this);
-    this.clients = new Clients(this);
-    this.accounts = new Accounts(this);
-    this.connect = new Connect(this);
-    this.contacts = new Contacts(this);
-    this.banks = new Banks(this);
-    this.payins = new Payins(this);
-    this.transactions = new Transactions(this);
-    this.documents = new Documents(this);
-    this.catalog = new Catalog(this);
-    this.sandbox = new Sandbox(this);
-  }
-
-  static connect(options: HevnOptions): Hevn {
-    const environment = resolveEnvironment(options.environment ?? Hevn.environmentFromEnv());
-    const http = new Http(environment, options.fetch);
-    const verifier = new IntentVerifier({ environment, now: options.now });
-    const session = new Session({ http, key: options.key, email: options.email, verifier, refreshToken: options.refreshToken, now: options.now });
-    return new Hevn({ http, session, key: options.key, verifier });
-  }
-
-  /**
-   * `HEVN_ENV` picks the environment. `HEVN_API_URL` and `HEVN_PRIVY_APP_ID` point it at another deployment,
-   * e.g. a local backend on its own Privy app; approvals are still verified against that app id.
-   */
-  static environmentFromEnv(): Environment {
-    const base = ENVIRONMENTS[process.env.HEVN_ENV === 'production' ? 'production' : 'sandbox'];
-    return {
-      ...base,
-      apiUrl: process.env.HEVN_API_URL || base.apiUrl,
-      privyAppId: process.env.HEVN_PRIVY_APP_ID || base.privyAppId,
-    };
-  }
-
-  get environment(): Environment {
-    return this.http.environment;
-  }
-
-  actingAs(clientId: ClientId | string): Hevn {
-    if (!/^cl_[A-Za-z0-9]+$/.test(clientId)) throw new TypeError(`${clientId} is not a cl_… client id`);
-    return new Hevn(this, clientId as ClientId);
-  }
-
-  async me(): Promise<Hevn> {
-    if (!this.session.userId) await this.session.token();
-    return this.actingAs(this.session.userId as ClientId);
-  }
-
-  login(): Promise<Tokens> {
-    return this.session.login();
-  }
+  abstract request(method: string, path: string, options?: RequestOptions): Promise<Response>;
 
   get<T>(path: string, query?: Query): Promise<T> {
     return this.call<T>('GET', path, { query });
@@ -188,20 +130,225 @@ export class Hevn {
   }
 
   async call<T>(method: string, path: string, options: RequestOptions = {}): Promise<T> {
-    return this.http.json<T>(await this.send(method, path, options));
+    return this.http.json<T>(await this.request(method, path, options));
   }
 
   async download(path: string, query: Query, into: string): Promise<string> {
-    const response = await this.send('GET', path, { query });
+    const response = await this.request('GET', path, { query });
     if (!response.ok) await this.http.json(response);
     return saveTo(response, into);
   }
+}
+
+/**
+ * The session of one integrator. Three entry points hang off it, one per way of holding money:
+ * `own` (your integrator account and its sub accounts, signed with the developer key), `connect` (clients linked
+ * through HEVN Connect, whose holder signs) and `externalWallets` (clients created through the API, whose own wallet pays).
+ * Calls made on `Hevn` itself send no `X-Hevn-Account`.
+ */
+export class Hevn extends Api {
+  static readonly CONFIRM_AGAIN = new Set(['funding_in_progress', 'bundler_rejected', 'bundler_unavailable']);
+  static readonly REOPEN = new Set(['funding_attempt_expired']);
+
+  static isAccountId(account: unknown): account is AccountId {
+    return typeof account === 'string' && account.startsWith('acc_');
+  }
+
+  static accountId(value: string): AccountId {
+    if (!/^acc_[A-Za-z0-9]+$/.test(value)) throw new TypeError(`${value} is not an acc_… account id`);
+    return value as AccountId;
+  }
+
+  static clientId(value: string): ClientId {
+    if (!/^cl_[A-Za-z0-9]+$/.test(value)) throw new TypeError(`${value} is not a cl_… client id`);
+    return value as ClientId;
+  }
+
+  readonly http: Http;
+  readonly session: Session;
+  readonly key: DeveloperKey;
+  readonly verifier: IntentVerifier;
+
+  readonly own: IntegratorAccount;
+  readonly connect: Connect;
+  readonly externalWallets: ExternalWallets;
+  readonly clients: Clients;
+  readonly escrow: Escrow;
+  readonly catalog: Catalog;
+
+  constructor(options: HevnOptions) {
+    super();
+    const environment = resolveEnvironment(options.environment ?? Hevn.environmentFromEnv());
+    this.key = options.key;
+    this.http = new Http(environment, options.fetch);
+    this.verifier = new IntentVerifier({ environment, now: options.now });
+    this.session = new Session({
+      http: this.http,
+      key: options.key,
+      email: options.email,
+      verifier: this.verifier,
+      refreshToken: options.refreshToken,
+      now: options.now,
+    });
+    this.own = new IntegratorAccount(this);
+    this.connect = new Connect(this);
+    this.externalWallets = new ExternalWallets(this);
+    this.clients = new Clients(this);
+    this.escrow = new Escrow(this);
+    this.catalog = new Catalog(this);
+  }
+
+  /**
+   * `HEVN_ENV` picks the environment. `HEVN_API_URL` and `HEVN_PRIVY_APP_ID` point it at another deployment,
+   * e.g. a local backend on its own Privy app; approvals are still verified against that app id.
+   */
+  static environmentFromEnv(): Environment {
+    const base = ENVIRONMENTS[process.env.HEVN_ENV === 'production' ? 'production' : 'sandbox'];
+    return {
+      ...base,
+      apiUrl: process.env.HEVN_API_URL || base.apiUrl,
+      privyAppId: process.env.HEVN_PRIVY_APP_ID || base.privyAppId,
+    };
+  }
+
+  get environment(): Environment {
+    return this.http.environment;
+  }
+
+  login(): Promise<Tokens> {
+    return this.session.login();
+  }
+
+  async request(method: string, path: string, options: RequestOptions = {}, account?: ClientId): Promise<Response> {
+    for (let retried = false; ; retried = true) {
+      const headers: Record<string, string> = { authorization: `Bearer ${await this.session.token(retried)}` };
+      if (account) headers['x-hevn-account'] = account;
+      const response = await this.http.send(method, path, headers, options);
+      if (response.status !== 401 || retried) return response;
+    }
+  }
+}
+
+/** HEVN Connect: the customer links a HEVN account in the sign-in window and approves each payout there. */
+export class Connect {
+  readonly hevn: Hevn;
+
+  constructor(hevn: Hevn) {
+    this.hevn = hevn;
+  }
+
+  /** A short-lived session of the sign-in window: `link` an account, `sign` one payout, or `verify` an individual. */
+  session<T = ConnectSession>(input: ConnectSessionInput): Promise<T> {
+    return this.hevn.post<T>('/connect/sessions', input);
+  }
+
+  /** Exchanges the code the window returned for the client the holder linked. */
+  link<T = Client>(code: string, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.hevn.post<T>('/clients/link', { code }, options);
+  }
+
+  client(clientId: string): ConnectClient {
+    return new ConnectClient(this.hevn, Hevn.clientId(clientId));
+  }
+}
+
+/** External wallets: the client is created through the API and its money settles on a wallet the customer holds. */
+export class ExternalWallets {
+  readonly hevn: Hevn;
+
+  constructor(hevn: Hevn) {
+    this.hevn = hevn;
+  }
+
+  /** Requests a company client. HEVN enables this per integrator; without the grant it answers `403 client_creation_not_enabled`. */
+  create<T = Client>(input: ClientCreateInput, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.hevn.post<T>('/clients', input, options);
+  }
+
+  client(clientId: string): ExternalWalletClient {
+    return new ExternalWalletClient(this.hevn, Hevn.clientId(clientId));
+  }
+}
+
+/** Every client of the integrator, linked or created, and what any of them takes whichever way it holds its money. */
+export class Clients {
+  readonly hevn: Hevn;
+
+  constructor(hevn: Hevn) {
+    this.hevn = hevn;
+  }
+
+  list<T = Client>(query?: Query): Promise<Page<T>> {
+    return this.hevn.get<Page<T>>('/clients', query);
+  }
+
+  /** A client without its way of paying: profile, KYB, virtual accounts, payins and the ledger. Payouts are on `connect.client` and `externalWallets.client`. */
+  client(clientId: string): ClientHandle {
+    return new ClientHandle(this.hevn, Hevn.clientId(clientId));
+  }
+}
+
+/**
+ * One HEVN account the calls act on, named in `X-Hevn-Account`: your integrator account or a client.
+ * It carries what every account takes; who may sign for its money is what the three subclasses add.
+ */
+export abstract class HevnAccount extends Api {
+  readonly hevn: Hevn;
+  readonly kyb = new Kyb(this);
+  readonly documents = new Documents(this);
+  readonly contacts = new Contacts(this);
+  readonly banks = new Banks(this);
+  readonly payins = new Payins(this);
+  readonly transactions = new Transactions(this);
+  readonly sandbox = new Sandbox(this);
+
+  constructor(hevn: Hevn) {
+    super();
+    this.hevn = hevn;
+  }
+
+  abstract id(): Promise<ClientId>;
+
+  get http(): Http {
+    return this.hevn.http;
+  }
+
+  async request(method: string, path: string, options: RequestOptions = {}): Promise<Response> {
+    return this.hevn.request(method, path, options, await this.id());
+  }
+
+  profile<T = Client>(): Promise<T> {
+    return this.get<T>('/client');
+  }
+
+  update<T = Client>(body: Record<string, unknown>): Promise<T> {
+    return this.patch<T>('/client', body);
+  }
+
+  balance<T = ClientBalance>(): Promise<T> {
+    return this.get<T>('/client/balance');
+  }
+}
+
+/**
+ * Your integrator account: its main wallet and its sub accounts. The developer key signs for these and for nothing else,
+ * so the co-signed flows (`payouts.send`, `swaps.send`, a sub account) exist here and on no client.
+ */
+export class IntegratorAccount extends HevnAccount {
+  readonly accounts = new OwnAccounts(this);
+  readonly payouts = new SignedPayouts(this);
+  readonly swaps = new Swaps(this);
+
+  /** Your own `cl_…` id: the `userId` of the session, which is opened here when there is none yet. */
+  async id(): Promise<ClientId> {
+    if (!this.hevn.session.userId) await this.hevn.session.token();
+    return this.hevn.session.userId as ClientId;
+  }
 
   async smartWallet(): Promise<HexString> {
-    const scoped = this.clientId ? this : await this.me();
-    const client = await scoped.get<Client>('/client');
+    const client = await this.profile();
     if (!HexCheck.isAddress(client.baseSmartWallet)) {
-      throw new IntentRefused('intent_mismatch', `Client ${client.id} has no Base smart wallet yet.`);
+      throw new IntentRefused('intent_mismatch', `Account ${client.id} has no Base smart wallet yet.`);
     }
     return client.baseSmartWallet;
   }
@@ -210,18 +357,13 @@ export class Hevn {
     return Hevn.isAccountId(account) ? (await this.accounts.sub(account)).address : this.smartWallet();
   }
 
-  async expectation(expect: FlowExpectation): Promise<CoSignExpectation> {
-    if (expect.intent !== 'client') return expect as CoSignExpectation;
-    return { ...expect, intent: { smartWallet: await this.smartWallet() } };
-  }
-
   async confirmUntilSettled(path: string, signature: string, options: { deadlineMs?: number } = {}): Promise<Receipt> {
     const until = Date.now() + (options.deadlineMs ?? 180_000);
     let delay = 1_000;
     for (;;) {
       let reason = 'submitted';
       try {
-        const receipt = await this.post<Receipt>(path, { signature, publicKey: this.key.publicKey });
+        const receipt = await this.post<Receipt>(path, { signature, publicKey: this.hevn.key.publicKey });
         if (receipt.status !== 'submitted') return receipt;
       } catch (error) {
         if (!(error instanceof HevnApiError)) {
@@ -245,28 +387,34 @@ export class Hevn {
   async coSign<Prepared extends CoSignable>(
     open: (idempotencyKey: string) => Promise<Prepared>,
     confirmPath: (prepared: Prepared) => string,
-    expect: FlowExpectation,
+    expect: CoSignExpectation,
     windowMs: number,
     options: FlowOptions,
     source?: AccountKey | AccountId,
   ): Promise<Settlement<Prepared>> {
     const idempotencyKey = options.idempotencyKey ?? randomUUID();
-    let expected = await this.expectation(expect);
+    let expected = expect;
     for (let attempt = 0; ; attempt += 1) {
       const prepared = await open(idempotencyKey);
+      const status = (prepared as { status?: string }).status;
+      if (prepared.authorization === 'client') {
+        throw new IntentRefused('authorization_kind', 'The response leaves the payment to an account holder to sign, which your own account never does.', {
+          authorization: prepared.authorization,
+        });
+      }
       if (prepared.authorization === 'debit' && expected.debit && expected.debit.from === undefined) {
         const from = Hevn.isAccountId(source) ? await this.walletOf(source) : (expected.intent?.smartWallet ?? (await this.smartWallet()));
         expected = { ...expected, debit: { ...expected.debit, from } };
       }
-      if (prepared.authorization === 'wallet' && (prepared as { status?: string }).status === 'awaitingSignature') {
-        const transfer = this.verifier.walletTransfer(prepared, expected);
+      if (prepared.authorization === 'wallet' && status === 'awaitingSignature') {
+        const transfer = this.hevn.verifier.walletTransfer(prepared, expected);
         return { prepared, receipt: { id: prepared.id, status: 'awaitingSignature' }, transfer };
       }
-      if (prepared.authorization === 'client' || (prepared.approval == null && (prepared as { status?: string }).status !== 'awaitingSignature')) {
-        return { prepared, receipt: { id: prepared.id, status: (prepared as unknown as Receipt).status } };
+      if (prepared.approval == null && status !== 'awaitingSignature') {
+        return { prepared, receipt: { id: prepared.id, status: status as Receipt['status'] } };
       }
-      const decoded = this.verifier.coSign(prepared, expected, windowMs);
-      const signature = this.key.signBytes(decoded.bytes);
+      const decoded = this.hevn.verifier.coSign(prepared, expected, windowMs);
+      const signature = this.hevn.key.signBytes(decoded.bytes);
       try {
         const receipt = await this.confirmUntilSettled(confirmPath(prepared), signature, options);
         if (receipt.status !== 'failed' || attempt >= (options.reopenAttempts ?? 2))
@@ -276,145 +424,116 @@ export class Hevn {
       }
     }
   }
+}
 
-  private async send(method: string, path: string, options: RequestOptions): Promise<Response> {
-    for (let retried = false; ; retried = true) {
-      const headers: Record<string, string> = { authorization: `Bearer ${await this.session.token(retried)}` };
-      if (this.clientId) headers['x-hevn-account'] = this.clientId;
-      const response = await this.http.send(method, path, headers, options);
-      if (response.status !== 401 || retried) return response;
-    }
+/** A client: an account of one of your customers. The developer key reads and configures it and never signs for its money. */
+export class ClientHandle extends HevnAccount {
+  readonly clientId: ClientId;
+  readonly accounts: ClientAccounts = new ClientAccounts(this);
+
+  constructor(hevn: Hevn, clientId: ClientId) {
+    super(hevn);
+    this.clientId = clientId;
+  }
+
+  id(): Promise<ClientId> {
+    return Promise.resolve(this.clientId);
   }
 }
 
-export class Clients {
-  readonly hevn: Hevn;
-
-  constructor(hevn: Hevn) {
-    this.hevn = hevn;
-  }
-
-  create<T = Client>(input: ClientCreateInput, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.post<T>('/clients', input, options);
-  }
-
-  list<T = Client>(query?: Query): Promise<Page<T>> {
-    return this.hevn.get<Page<T>>('/clients', query);
-  }
-
-  link<T = Client>(code: string, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.post<T>('/clients/link', { code }, options);
-  }
-
-  current<T = Client>(): Promise<T> {
-    return this.hevn.get<T>('/client');
-  }
-
-  update<T = Client>(body: Record<string, unknown>): Promise<T> {
-    return this.hevn.patch<T>('/client', body);
-  }
-
-  balance<T = ClientBalance>(): Promise<T> {
-    return this.hevn.get<T>('/client/balance');
-  }
-
-  kyb<T = unknown>(): Promise<T> {
-    return this.hevn.get<T>('/client/kyb');
-  }
-
-  submitKyb<T = unknown>(body: Record<string, unknown>, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.put<T>('/client/kyb', body, options);
-  }
-
-  completeKyb<T = unknown>(options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.post<T>('/client/kyb/complete', {}, options);
-  }
+/** A client linked through HEVN Connect. Its money is on its own main wallet; a payout is booked here and approved by the holder. */
+export class ConnectClient extends ClientHandle {
+  readonly payouts = new HolderPayouts(this);
+  readonly swaps = new SwapPreviews(this);
 }
 
-export class Accounts {
-  readonly hevn: Hevn;
+/** A client created through the API. Its money is on external accounts: addresses the customer holds and pays from. */
+export class ExternalWalletClient extends ClientHandle {
+  override readonly accounts = new ExternalAccounts(this);
+  readonly payouts = new WalletPayouts(this);
+}
 
-  constructor(hevn: Hevn) {
-    this.hevn = hevn;
+/** The `acc_…` accounts of a HEVN account, both kinds: read-only. */
+export class ClientAccounts<Account extends HevnAccount = HevnAccount> {
+  readonly account: Account;
+
+  constructor(account: Account) {
+    this.account = account;
   }
 
   list<T = ClientAccount>(query?: Query): Promise<Page<T>> {
-    return this.hevn.get<Page<T>>('/client/accounts', query);
-  }
-
-  create<T = ClientAccount>(input: ClientAccountCreateInput, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.post<T>('/client/accounts', input, options);
+    return this.account.get<Page<T>>('/client/accounts', query);
   }
 
   get<T = ClientAccount>(accountId: string): Promise<T> {
-    return this.hevn.get<T>(`/client/accounts/${encodeURIComponent(accountId)}`);
+    return this.account.get<T>(`/client/accounts/${encodeURIComponent(accountId)}`);
+  }
+}
+
+/** External accounts: addresses the account holder keeps and signs for. */
+export class ExternalAccounts<Account extends HevnAccount = HevnAccount> extends ClientAccounts<Account> {
+  /** The same address with the same label answers the same account. */
+  register<T = ClientAccount>(input: ExternalAccountInput, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.account.post<T>('/client/accounts', input, options);
   }
 
-  async sub(accountId: string): Promise<SubAccount> {
-    return this.hevn.verifier.subAccount(await this.get(accountId), accountId);
-  }
-
+  /** Archives an external account and closes the virtual accounts opened on it. A sub account answers `409 account_archive_unsupported`. */
   archive<T = ClientAccount>(accountId: string, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.delete<T>(`/client/accounts/${encodeURIComponent(accountId)}`, options);
+    return this.account.delete<T>(`/client/accounts/${encodeURIComponent(accountId)}`, options);
   }
 }
 
-export class ConnectSessions {
-  readonly hevn: Hevn;
-
-  constructor(hevn: Hevn) {
-    this.hevn = hevn;
+/** The accounts of your integrator account: sub accounts, opened and signed for with the developer key, next to external ones. */
+export class OwnAccounts extends ExternalAccounts<IntegratorAccount> {
+  /** Opens a sub account. The label together with the asset is the idempotency anchor: repeating them answers the account that carries them. */
+  open(input: SubAccountInput = {}): Promise<SubAccount> {
+    return this.account.post<SubAccount>('/client/accounts', { kind: 'sub', ...input });
   }
 
-  create<T = ConnectSession>(body: ConnectSessionCreateInput): Promise<T> {
-    return this.hevn.post<T>('/connect/sessions', body);
-  }
-}
-
-export class Connect {
-  readonly hevn: Hevn;
-  readonly sessions: ConnectSessions;
-
-  constructor(hevn: Hevn) {
-    this.hevn = hevn;
-    this.sessions = new ConnectSessions(hevn);
+  /** Reads an account and refuses one that is not a sub account of yours on Base. */
+  async sub(accountId: string): Promise<SubAccount> {
+    return this.account.hevn.verifier.subAccount(await this.get(accountId), accountId);
   }
 }
 
-export class Payouts {
-  readonly hevn: Hevn;
+/** What every account may do with payouts: price one and read one. */
+export class Payouts<Account extends HevnAccount = HevnAccount> {
+  readonly account: Account;
 
-  constructor(hevn: Hevn) {
-    this.hevn = hevn;
-  }
-
-  create(input: PayoutCreateInput, options: { idempotencyKey: string }): Promise<Payout> {
-    return this.hevn.post<Payout>('/payouts', { ...input, publicKey: this.hevn.key.publicKey }, options);
+  constructor(account: Account) {
+    this.account = account;
   }
 
   preview<T = PayoutPreview>(rail: string, amount: MoneyAmount): Promise<T> {
-    return this.hevn.post<T>('/payouts/preview', { rail, amount });
+    return this.account.post<T>('/payouts/preview', { rail, amount });
   }
 
   get<T = PayoutRead>(payoutId: string): Promise<T> {
-    return this.hevn.get<T>(`/payouts/${encodeURIComponent(payoutId)}`);
+    return this.account.get<T>(`/payouts/${encodeURIComponent(payoutId)}`);
+  }
+}
+
+/** Payouts of your integrator account: prepared, verified, co-signed with the developer key and confirmed. */
+export class SignedPayouts extends Payouts<IntegratorAccount> {
+  create(input: PayoutCreateInput, options: { idempotencyKey: string }): Promise<Payout> {
+    return this.account.post<Payout>('/payouts', { ...input, publicKey: this.account.hevn.key.publicKey }, options);
   }
 
   confirm(payoutId: string, signature: string): Promise<Receipt> {
-    return this.hevn.post<Receipt>(`/payouts/${encodeURIComponent(payoutId)}/confirm`, { signature, publicKey: this.hevn.key.publicKey });
+    return this.account.post<Receipt>(`/payouts/${encodeURIComponent(payoutId)}/confirm`, { signature, publicKey: this.account.hevn.key.publicKey });
   }
 
   verify(payout: Payout, expect: CoSignExpectation) {
-    return this.hevn.verifier.coSign(payout, expect, APPROVAL_WINDOW_MS.payout);
+    return this.account.hevn.verifier.coSign(payout, expect, APPROVAL_WINDOW_MS.payout);
   }
 
   verifyTransfer(payout: Payout, expect: CoSignExpectation): WalletTransfer {
-    return this.hevn.verifier.walletTransfer(payout, expect);
+    return this.account.hevn.verifier.walletTransfer(payout, expect);
   }
 
-  send(input: PayoutCreateInput, expect: FlowExpectation, options: FlowOptions = {}): Promise<Settlement<Payout>> {
+  send(input: PayoutCreateInput, expect: CoSignExpectation, options: FlowOptions = {}): Promise<Settlement<Payout>> {
     const bound = Hevn.isAccountId(input.sourceAccount);
-    return this.hevn.coSign(
+    return this.account.coSign(
       (idempotencyKey) => this.create(input, { idempotencyKey }),
       (payout) => `/payouts/${encodeURIComponent(payout.id)}/confirm`,
       bound ? { ...expect, intent: undefined, allow: expect.allow?.filter((kind) => kind !== 'intent') } : expect,
@@ -425,39 +544,72 @@ export class Payouts {
   }
 }
 
-export class Swaps {
-  readonly hevn: Hevn;
+/** Payouts of a client linked through HEVN Connect: booked by you, approved by the holder in a `sign` session. */
+export class HolderPayouts extends Payouts {
+  /** Books the payout and answers it only when it waits for the holder: nothing to sign with the developer key, nothing for a wallet to send. */
+  async book(input: HolderPayoutInput, options: { idempotencyKey: string }): Promise<HolderPayout> {
+    const payout = await this.account.post<Payout>('/payouts', input, options);
+    if (payout.authorization !== 'client' || payout.approval || payout.debit || payout.intent || payout.transfer) {
+      throw new IntentRefused('authorization_kind', `The payout authorizes a ${String(payout.authorization)}, not the holder's own signature.`, {
+        authorization: payout.authorization,
+      });
+    }
+    return payout as HolderPayout;
+  }
+}
 
-  constructor(hevn: Hevn) {
-    this.hevn = hevn;
+/** Payouts funded by an external account: booked by you, paid by one transfer the customer's wallet sends. */
+export class WalletPayouts extends Payouts {
+  /** Books the payout and checks the transfer instruction before returning it: chain, token contract, sender and amount. */
+  async book(input: WalletPayoutInput, expect: WalletExpectation, options: { idempotencyKey: string }): Promise<WalletFunding> {
+    const payout = await this.account.post<Payout>('/payouts', input, options);
+    if (payout.authorization !== 'wallet') {
+      throw new IntentRefused('authorization_kind', `The payout authorizes a ${String(payout.authorization)}, not a wallet transfer.`, {
+        authorization: payout.authorization,
+      });
+    }
+    if (payout.status !== 'awaitingSignature') return { payout: payout as WalletPayout };
+    return { payout: payout as WalletPayout, transfer: this.account.hevn.verifier.walletTransfer(payout, expect) };
+  }
+}
+
+/** Pricing a swap reserves nothing and is open to every account that holds a main wallet. */
+export class SwapPreviews<Account extends HevnAccount = HevnAccount> {
+  readonly account: Account;
+
+  constructor(account: Account) {
+    this.account = account;
   }
 
   preview<T = SwapPreview>(input: SwapCreateInput): Promise<T> {
-    return this.hevn.post<T>('/swaps/preview', input);
+    return this.account.post<T>('/swaps/preview', input);
   }
+}
 
+/** Swaps between the accounts of your integrator account, and moves to, from and between its sub accounts. */
+export class Swaps extends SwapPreviews<IntegratorAccount> {
   create(input: SwapCreateInput, options: { idempotencyKey: string }): Promise<Swap> {
-    return this.hevn.post<Swap>('/swaps', { ...input, publicKey: this.hevn.key.publicKey }, options);
+    return this.account.post<Swap>('/swaps', { ...input, publicKey: this.account.hevn.key.publicKey }, options);
   }
 
   get<T = SwapRead>(swapId: string): Promise<T> {
-    return this.hevn.get<T>(`/swaps/${encodeURIComponent(swapId)}`);
+    return this.account.get<T>(`/swaps/${encodeURIComponent(swapId)}`);
   }
 
   confirm(swapId: string, signature: string): Promise<Receipt> {
-    return this.hevn.post<Receipt>(`/swaps/${encodeURIComponent(swapId)}/confirm`, { signature, publicKey: this.hevn.key.publicKey });
+    return this.account.post<Receipt>(`/swaps/${encodeURIComponent(swapId)}/confirm`, { signature, publicKey: this.account.hevn.key.publicKey });
   }
 
   verify(swap: Swap, expect: CoSignExpectation) {
-    return this.hevn.verifier.coSign(swap, expect, APPROVAL_WINDOW_MS.swap);
+    return this.account.hevn.verifier.coSign(swap, expect, APPROVAL_WINDOW_MS.swap);
   }
 
-  async send(input: SwapCreateInput, expect: FlowExpectation, options: FlowOptions = {}): Promise<Settlement<Swap>> {
+  async send(input: SwapCreateInput, expect: CoSignExpectation, options: FlowOptions = {}): Promise<Settlement<Swap>> {
     const move = Hevn.isAccountId(input.sourceAccount) || Hevn.isAccountId(input.destinationAccount);
-    return this.hevn.coSign(
+    return this.account.coSign(
       async (idempotencyKey) => {
         const swap = await this.create(input, { idempotencyKey });
-        return move ? this.hevn.verifier.move(swap, input) : swap;
+        return move ? this.account.hevn.verifier.move(swap, input) : swap;
       },
       (swap) => `/swaps/${encodeURIComponent(swap.id)}/confirm`,
       move ? await this.moveExpectation(input, expect) : expect,
@@ -467,10 +619,10 @@ export class Swaps {
     );
   }
 
-  private async moveExpectation(input: SwapCreateInput, expect: FlowExpectation): Promise<FlowExpectation> {
+  private async moveExpectation(input: SwapCreateInput, expect: CoSignExpectation): Promise<CoSignExpectation> {
     if (!expect.debit) throw new IntentRefused('authorization_kind', 'A move to or from a sub account is a debit, and no expected debit was given.');
-    const from = await this.hevn.walletOf(input.sourceAccount);
-    const to = await this.hevn.walletOf(input.destinationAccount);
+    const from = await this.account.walletOf(input.sourceAccount);
+    const to = await this.account.walletOf(input.destinationAccount);
     if (HexCheck.same(from, to) || (expect.debit.address && !HexCheck.same(expect.debit.address, to))) {
       throw new IntentRefused('account_mismatch', `The move must pay ${to}, the address of ${input.destinationAccount}.`, { from, to });
     }
@@ -481,6 +633,7 @@ export class Swaps {
   }
 }
 
+/** Escrow deals you operate between two clients. Every escrow route refuses `X-Hevn-Account`, so they are called as the integrator. */
 export class Escrow {
   static readonly PENDING = new Set(['signing', 'submitted']);
   static readonly REPREPARE = new Set(['approval_expired', 'approval_consumed']);
@@ -492,27 +645,27 @@ export class Escrow {
   }
 
   create(input: EscrowCreateInput, options: { idempotencyKey: string }): Promise<EscrowDeal> {
-    return this.unbound().post<EscrowDeal>('/escrow', input, options);
+    return this.hevn.post<EscrowDeal>('/escrow', input, options);
   }
 
   list(query?: Query): Promise<Page<EscrowDeal>> {
-    return this.unbound().get<Page<EscrowDeal>>('/escrow', query);
+    return this.hevn.get<Page<EscrowDeal>>('/escrow', query);
   }
 
   get(escrowId: string): Promise<EscrowDeal> {
-    return this.unbound().get<EscrowDeal>(`/escrow/${encodeURIComponent(escrowId)}`);
+    return this.hevn.get<EscrowDeal>(`/escrow/${encodeURIComponent(escrowId)}`);
   }
 
   sync(escrowId: string): Promise<EscrowDeal> {
-    return this.unbound().post<EscrowDeal>(`/escrow/${encodeURIComponent(escrowId)}/sync`);
+    return this.hevn.post<EscrowDeal>(`/escrow/${encodeURIComponent(escrowId)}/sync`);
   }
 
   prepare(escrowId: string, input: EscrowActionInput, options: { idempotencyKey: string }): Promise<EscrowActionResult> {
-    return this.unbound().post<EscrowActionResult>(`/escrow/${encodeURIComponent(escrowId)}/actions`, input, options);
+    return this.hevn.post<EscrowActionResult>(`/escrow/${encodeURIComponent(escrowId)}/actions`, input, options);
   }
 
   confirm(escrowId: string, idempotencyKey: string, signature: string): Promise<EscrowActionResult> {
-    return this.unbound().post<EscrowActionResult>(`/escrow/${encodeURIComponent(escrowId)}/actions/${encodeURIComponent(idempotencyKey)}/confirm`, {
+    return this.hevn.post<EscrowActionResult>(`/escrow/${encodeURIComponent(escrowId)}/actions/${encodeURIComponent(idempotencyKey)}/confirm`, {
       signature,
       publicKey: this.hevn.key.publicKey,
     });
@@ -584,129 +737,145 @@ export class Escrow {
     );
     return { ...result, deal, action: deal.action ?? result.action };
   }
+}
 
-  private unbound(): Hevn {
-    return this.hevn.clientId ? new Hevn(this.hevn) : this.hevn;
+export class Kyb {
+  readonly account: HevnAccount;
+
+  constructor(account: HevnAccount) {
+    this.account = account;
+  }
+
+  read<T = unknown>(): Promise<T> {
+    return this.account.get<T>('/client/kyb');
+  }
+
+  submit<T = unknown>(body: Record<string, unknown>, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.account.put<T>('/client/kyb', body, options);
+  }
+
+  complete<T = unknown>(options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.account.post<T>('/client/kyb/complete', {}, options);
   }
 }
 
 export class Contacts {
-  readonly hevn: Hevn;
+  readonly account: HevnAccount;
 
-  constructor(hevn: Hevn) {
-    this.hevn = hevn;
+  constructor(account: HevnAccount) {
+    this.account = account;
   }
 
-  create<T = unknown>(body: Record<string, unknown>, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.post<T>('/contacts', body, options);
+  create<T = Contact>(body: Record<string, unknown>, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.account.post<T>('/contacts', body, options);
   }
 
-  list<T = unknown>(query?: Query): Promise<Page<T>> {
-    return this.hevn.get<Page<T>>('/contacts', query);
+  list<T = Contact>(query?: Query): Promise<Page<T>> {
+    return this.account.get<Page<T>>('/contacts', query);
   }
 
-  get<T = unknown>(contactId: string): Promise<T> {
-    return this.hevn.get<T>(`/contacts/${encodeURIComponent(contactId)}`);
+  get<T = Contact>(contactId: string): Promise<T> {
+    return this.account.get<T>(`/contacts/${encodeURIComponent(contactId)}`);
   }
 
-  update<T = unknown>(contactId: string, body: Record<string, unknown>, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.patch<T>(`/contacts/${encodeURIComponent(contactId)}`, body, options);
+  update<T = Contact>(contactId: string, body: Record<string, unknown>, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.account.patch<T>(`/contacts/${encodeURIComponent(contactId)}`, body, options);
   }
 
-  remove<T = unknown>(contactId: string, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.delete<T>(`/contacts/${encodeURIComponent(contactId)}`, options);
+  remove<T = Contact>(contactId: string, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.account.delete<T>(`/contacts/${encodeURIComponent(contactId)}`, options);
   }
 
-  capabilities<T = unknown>(contactId: string, query?: { amount?: MoneyAmount }): Promise<T> {
-    return this.hevn.get<T>(`/contacts/${encodeURIComponent(contactId)}/capabilities`, query);
+  capabilities<T = ContactCapabilities>(contactId: string, query?: { amount?: MoneyAmount }): Promise<T> {
+    return this.account.get<T>(`/contacts/${encodeURIComponent(contactId)}/capabilities`, query);
   }
 }
 
 export class Banks {
-  readonly hevn: Hevn;
+  readonly account: HevnAccount;
 
-  constructor(hevn: Hevn) {
-    this.hevn = hevn;
+  constructor(account: HevnAccount) {
+    this.account = account;
   }
 
   list<T = RailList>(): Promise<T> {
-    return this.hevn.get<T>('/banks');
+    return this.account.get<T>('/banks');
   }
 
   open<T = Rail>(input: RailOpenInput, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.post<T>('/banks', input, options);
+    return this.account.post<T>('/banks', input, options);
   }
 
-  get<T = Rail>(product: string, query?: { accountId?: string }): Promise<T> {
-    return this.hevn.get<T>(`/banks/${encodeURIComponent(product)}`, query);
+  get<T = Rail>(product: string, query?: { accountId?: AccountId }): Promise<T> {
+    return this.account.get<T>(`/banks/${encodeURIComponent(product)}`, query);
   }
 
   rate<T = RailRate>(product: string): Promise<T> {
-    return this.hevn.get<T>(`/banks/${encodeURIComponent(product)}/rate`);
+    return this.account.get<T>(`/banks/${encodeURIComponent(product)}/rate`);
   }
 }
 
 export class Payins {
-  readonly hevn: Hevn;
+  readonly account: HevnAccount;
 
-  constructor(hevn: Hevn) {
-    this.hevn = hevn;
+  constructor(account: HevnAccount) {
+    this.account = account;
   }
 
   create<T = Payin>(input: PayinCreateInput, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.post<T>('/payins', input, options);
+    return this.account.post<T>('/payins', input, options);
   }
 
   instructions<T = PayinInstructions>(payinId: string, body: Record<string, unknown> = {}, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.post<T>(`/payins/${encodeURIComponent(payinId)}/instructions`, body, options);
+    return this.account.post<T>(`/payins/${encodeURIComponent(payinId)}/instructions`, body, options);
   }
 
   get<T = Payin>(payinId: string): Promise<T> {
-    return this.hevn.get<T>(`/payins/${encodeURIComponent(payinId)}`);
+    return this.account.get<T>(`/payins/${encodeURIComponent(payinId)}`);
   }
 }
 
 export class Transactions {
-  readonly hevn: Hevn;
+  readonly account: HevnAccount;
 
-  constructor(hevn: Hevn) {
-    this.hevn = hevn;
+  constructor(account: HevnAccount) {
+    this.account = account;
   }
 
   list<T = Transaction>(query?: Query): Promise<Page<T>> {
-    return this.hevn.get<Page<T>>('/transactions', query);
+    return this.account.get<Page<T>>('/transactions', query);
   }
 
-  summary<T = unknown>(query?: Query): Promise<T> {
-    return this.hevn.get<T>('/transactions/summary', query);
+  summary<T = TransactionSummary>(query?: Query): Promise<T> {
+    return this.account.get<T>('/transactions/summary', query);
   }
 
   get<T = TransactionDetail>(transactionId: string): Promise<T> {
-    return this.hevn.get<T>(`/transactions/${encodeURIComponent(transactionId)}`);
+    return this.account.get<T>(`/transactions/${encodeURIComponent(transactionId)}`);
   }
 
-  sync<T = unknown>(): Promise<T> {
-    return this.hevn.post<T>('/transactions/sync');
+  sync<T = LedgerSync>(): Promise<T> {
+    return this.account.post<T>('/transactions/sync');
   }
 
   export(query: Query, into: string): Promise<string> {
-    return this.hevn.download('/transactions/export', query, into);
+    return this.account.download('/transactions/export', query, into);
   }
 }
 
 export class Documents {
-  readonly hevn: Hevn;
+  readonly account: HevnAccount;
 
-  constructor(hevn: Hevn) {
-    this.hevn = hevn;
+  constructor(account: HevnAccount) {
+    this.account = account;
   }
 
   upload<T = unknown>(body: Record<string, unknown>, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.post<T>('/documents', body, options);
+    return this.account.post<T>('/documents', body, options);
   }
 
   content<T = unknown>(documentId: string, body: Record<string, unknown>, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.put<T>(`/documents/${encodeURIComponent(documentId)}/content`, body, options);
+    return this.account.put<T>(`/documents/${encodeURIComponent(documentId)}/content`, body, options);
   }
 }
 
@@ -726,31 +895,42 @@ export class Catalog {
   }
 }
 
+/** The emulation routes of the sandbox; production answers 404. */
 export class Sandbox {
-  readonly hevn: Hevn;
+  readonly account: HevnAccount;
 
-  constructor(hevn: Hevn) {
-    this.hevn = hevn;
+  constructor(account: HevnAccount) {
+    this.account = account;
   }
 
-  treasury<T = unknown>(): Promise<T> {
-    return this.hevn.get<T>('/sandbox/treasury');
+  treasury<T = SandboxTreasury>(): Promise<T> {
+    return this.account.get<T>('/sandbox/treasury');
   }
 
-  deposit<T = unknown>(body: Record<string, unknown>, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.post<T>('/sandbox/deposits', body, options);
+  /**
+   * With `bankId`: a bank transfer into that virtual account, landing on the account its details were opened for.
+   * Without it: a faucet transfer to the main wallet, or to the sub account in `accountId`. An answer still
+   * `submitted` is repeated with the same `Idempotency-Key` until it settles.
+   */
+  deposit<T = SandboxCredit>(input: SandboxDepositInput, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.account.post<T>('/sandbox/deposits', input, options);
   }
 
-  completePayin<T = unknown>(payinId: string, body: Record<string, unknown> = {}, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.post<T>(`/sandbox/payins/${encodeURIComponent(payinId)}/complete`, body, options);
+  completePayin<T = SandboxCredit>(payinId: string, body: { remitter?: string } = {}, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.account.post<T>(`/sandbox/payins/${encodeURIComponent(payinId)}/complete`, body, options);
   }
 
   /** Plays the compliance reviewer on the client's latest KYB application: `approved`, or `rfi` / `rejected` with a comment. */
   kybStatus<T = unknown>(body: { status: 'approved' | 'rfi' | 'rejected'; comment?: string }): Promise<T> {
-    return this.hevn.post<T>('/sandbox/kyb/status', body);
+    return this.account.post<T>('/sandbox/kyb/status', body);
   }
 
-  payoutStatus<T = unknown>(payoutId: string, body: Record<string, unknown>, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.post<T>(`/sandbox/payouts/${encodeURIComponent(payoutId)}/status`, body, options);
+  /** Moves a fiat payout as the partner bank would. Only `failed` is accepted before the funding transfer is seen on chain. */
+  payoutStatus<T = SandboxPayoutMove>(
+    payoutId: string,
+    body: { status: Exclude<PayoutStatus, 'awaitingSignature'> },
+    options: { idempotencyKey?: string } = {},
+  ): Promise<T> {
+    return this.account.post<T>(`/sandbox/payouts/${encodeURIComponent(payoutId)}/status`, body, options);
   }
 }

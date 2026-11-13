@@ -1,4 +1,4 @@
-import { DeveloperKey, Hevn } from '@hevn/dapi-sdk';
+import { DeveloperKey, Hevn, type ConnectClient } from '@hevn/dapi-sdk';
 import { NextResponse, type NextRequest } from 'next/server';
 
 import { CallLog } from './calls';
@@ -45,11 +45,11 @@ export class Exchange {
     return this.connect();
   }
 
-  /** The signed-in visitor's HEVN client. Refuses with 401 when nobody is signed in. */
-  get client(): Hevn {
+  /** The signed-in visitor's HEVN client, linked through HEVN Connect. Refuses with 401 when nobody is signed in. */
+  get client(): ConnectClient {
     const current = session.read(this.request.cookies);
     if (!current) throw new Refusal(401, 'unauthorized', 'Sign in to continue.');
-    return this.partner.actingAs(current.clientId);
+    return this.partner.connect.client(current.clientId);
   }
 
   read<T extends object>(cookie: SignedCookie<T>): T | null {
@@ -88,7 +88,7 @@ export class Router {
 
   /** The developer's own HEVN session, signed in once with the key from the environment. */
   get partner(): Hevn {
-    this.partnerClient ??= Hevn.connect({ key: DeveloperKey.fromEnv(), email: config.email, fetch: this.calls.fetch });
+    this.partnerClient ??= new Hevn({ key: DeveloperKey.fromEnv(), email: config.email, fetch: this.calls.fetch });
     return this.partnerClient;
   }
 

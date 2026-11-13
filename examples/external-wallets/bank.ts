@@ -1,22 +1,23 @@
-import { DeveloperKey, Hevn, HevnApiError } from '../src/index.ts';
+import { DeveloperKey, Hevn, HevnApiError } from '../../src/index.ts';
 
-const [clientId, accountId, product = 'us'] = process.argv.slice(2);
-if (!clientId || !accountId) {
-  console.error('usage: node examples/external-account-bank.ts <cl_…> <acc_…> [product]');
+const [clientId, account, product = 'us'] = process.argv.slice(2);
+if (!clientId || !account) {
+  console.error('usage: node examples/external-wallets/bank.ts <cl_…> <acc_…> [product]');
   process.exit(1);
 }
 
-const hevn = Hevn.connect({ key: DeveloperKey.fromEnv(), email: process.env.HEVN_EMAIL ?? '' });
-const client = hevn.actingAs(clientId);
+const hevn = new Hevn({ key: DeveloperKey.fromEnv(), email: process.env.HEVN_EMAIL ?? '' });
+const client = hevn.externalWallets.client(clientId);
+const accountId = Hevn.accountId(account);
 
 try {
-  // Bank details bound to an external account: deposits are delivered as USDC to that address instead of the HEVN wallet.
+  // A virtual account bound to an external account: deposits are delivered as USDC to that address.
   // One record per client, product and account, so the request is safe to repeat.
   const requested = await client.banks.open({ product, accountId });
   console.log('rail', requested.product, requested.status ?? '-', requested.id ?? '-', 'delivers to', requested.accountId);
   for (const blocker of requested.blockers) console.log('waits on', blocker.code, blocker.message);
 
-  // The product is the path key; accountId picks the record that delivers to this account rather than the wallet's.
+  // The product is the path key; accountId picks the record that delivers to this account.
   const bound = await client.banks.get(product, { accountId });
   console.log('pay to', JSON.stringify(bound.requisites?.fields ?? {}), bound.requisites?.bankName ?? '', bound.requisites?.paymentReference ?? '');
 
@@ -26,6 +27,6 @@ try {
 } catch (error) {
   // Only some products can deliver to an external account; the others answer account_destination_unsupported.
   if (!(error instanceof HevnApiError)) throw error;
-  console.error('bank details refused:', error.status, error.code, error.message);
+  console.error('virtual account refused:', error.status, error.code, error.message);
   process.exit(2);
 }

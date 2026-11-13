@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
-import { pollUntil, type Hevn } from '@hevn/dapi-sdk';
+import { pollUntil, type ClientHandle } from '@hevn/dapi-sdk';
 
 interface Kyb {
   status: string;
@@ -21,19 +21,19 @@ export class SandboxKyb {
     'tax_identification_document',
   ];
 
-  constructor(private readonly client: Hevn) {}
+  constructor(private readonly client: ClientHandle) {}
 
   async pass(): Promise<Kyb> {
-    const before = await this.client.clients.kyb<Kyb>();
+    const before = await this.client.kyb.read<Kyb>();
     if (before.status === 'approved') return before;
     if (before.status !== 'pending') {
       const readiness = await this.submit();
       if (!readiness.ready) return readiness;
-      await this.client.clients.completeKyb();
+      await this.client.kyb.complete();
     }
     await this.client.sandbox.kybStatus({ status: 'approved' });
     return pollUntil(
-      () => this.client.clients.kyb<Kyb>(),
+      () => this.client.kyb.read<Kyb>(),
       (kyb) => kyb.status !== 'pending',
       { deadlineMs: 30_000 },
     );
@@ -45,8 +45,8 @@ export class SandboxKyb {
       const { id } = await this.client.documents.upload<{ id: string }>({ slot, fileName: `${slot}.pdf`, content });
       return { slot, uploadId: id };
     };
-    await this.client.clients.update({ phone: SandboxKyb.PHONE });
-    return this.client.clients.submitKyb<Kyb>({
+    await this.client.update({ phone: SandboxKyb.PHONE });
+    return this.client.kyb.submit<Kyb>({
       company: {
         legalName: 'Acme Fasteners LLC',
         country: 'US',

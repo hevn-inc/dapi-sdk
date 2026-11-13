@@ -1,7 +1,7 @@
 {
   "name": "@hevn/dapi-sdk",
   "version": "0.1.0",
-  "description": "Node.js SDK for the HEVN whitelabel API (/dapi/v1): developer-key sessions, intent verification and co-signing",
+  "description": "Node.js SDK for the HEVN API (/dapi/v1): HEVN Connect, external wallets and sub accounts, with every payment verified before it is signed",
   "license": "MIT",
   "type": "module",
   "main": "./src/index.ts",
@@ -24,6 +24,8 @@
   "scripts": {
     "test": "node --test \"_tests/**/*.test.ts\"",
     "test:e2e": "node --test --test-concurrency=1 \"_tests/e2e/*.e2e.ts\"",
+    "test:e2e:sub-accounts": "node --test _tests/e2e/sub-accounts.e2e.ts",
+    "test:e2e:external-wallets": "node --test _tests/e2e/external-wallets.e2e.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
@@ -34,6 +36,7 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "prettier": "3.6.2",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "viem": "2.57.13"
   }
 }

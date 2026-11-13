@@ -2,7 +2,7 @@ export type Hex = `0x${string}`;
 export type MoneyAmount = string;
 export type ClientId = `cl_${string}`;
 export type AccountId = `acc_${string}`;
-export type AccountKey = 'USDC' | 'EURC' | 'RD' | 'USDC_ARB' | 'FDIC_USD' | 'FDIC_EUR' | (string & {});
+export type AccountKey = 'USDC' | 'EURC' | 'RD' | 'USDC_ARB' | 'FDIC_USD' | 'FDIC_EUR' | 'KYC_CARDS';
 export type AccountChain = 'base' | 'arb' | 'eth' | 'op' | 'pol' | 'sol';
 export type RailProduct = 'us' | 'swift' | 'eu' | 'uae' | 'uk' | 'br' | 'mx' | 'co' | 'ar' | 'au' | 'ng' | 'ca' | 'dk' | 'no' | (string & {});
 
@@ -140,6 +140,15 @@ export interface PayoutCreateInput {
   sourceAccount?: AccountKey | AccountId;
 }
 
+/** A payout of a client linked through HEVN Connect: paid from the client's main wallet and signed by its holder. */
+export type HolderPayoutInput = Omit<PayoutCreateInput, 'sourceAccount'> & { sourceAccount?: AccountKey };
+
+/** A payout funded by an external account: the customer's wallet sends the transfer. */
+export type WalletPayoutInput = Omit<PayoutCreateInput, 'sourceAccount'> & { sourceAccount: AccountId };
+
+export type HolderPayout = Payout & { authorization: 'client'; approval: null; debit: null; intent: null };
+export type WalletPayout = Payout & { authorization: 'wallet'; approval: null; debit: null; intent: null };
+
 export interface Payout extends CoSignable {
   kind: 'fiat' | 'onchain';
   status: PayoutStatus;
@@ -219,20 +228,16 @@ export interface SwapRead {
 export type AccountKind = 'external' | 'sub';
 export type SubAccountAsset = 'USDC' | 'RD';
 
-export interface ExternalAccountCreateInput {
-  kind?: 'external';
+export interface ExternalAccountInput {
   chain: AccountChain;
   address: string;
   label?: string;
 }
 
-export interface SubAccountCreateInput {
-  kind: 'sub';
+export interface SubAccountInput {
   label?: string;
   asset?: SubAccountAsset;
 }
-
-export type ClientAccountCreateInput = ExternalAccountCreateInput | SubAccountCreateInput;
 
 export interface ClientAccount {
   accountId: AccountId;
@@ -288,7 +293,7 @@ export interface RailList {
 
 export interface RailOpenInput {
   product: RailProduct;
-  accountId?: AccountId | (string & {});
+  accountId?: AccountId;
 }
 
 export interface RailRate {
@@ -318,9 +323,11 @@ export interface PayinQuote {
   rate?: MoneyAmount | null;
 }
 
+export type PayinStatus = 'pending' | 'awaitingFunds' | 'processing' | 'inReview' | 'completed' | 'failed' | 'refunded' | 'canceled';
+
 export interface Payin {
   id: string;
-  status: string;
+  status: PayinStatus;
   rail?: string | null;
   quote: PayinQuote;
   paymentReference?: string | null;
@@ -353,10 +360,12 @@ export interface TransactionSide {
   usdRate?: MoneyAmount | null;
 }
 
+export type TransactionStatus = 'pending' | 'rfi' | 'success' | 'failed' | 'refunded';
+
 export interface Transaction {
   id?: string | null;
   type: string;
-  status: string;
+  status: TransactionStatus;
   isIncome: boolean;
   from?: TransactionSide | null;
   to?: TransactionSide | null;
@@ -377,6 +386,22 @@ export interface TransactionDetail extends Transaction {
   explorerUrl?: string | null;
   traceNumber?: string | null;
   attachmentIds: string[];
+}
+
+export interface TransactionSummary {
+  inflowUsd: MoneyAmount;
+  inflowCount: number;
+  outflowUsd: MoneyAmount;
+  outflowCount: number;
+  pendingInflowUsd: MoneyAmount;
+  pendingInflowCount: number;
+  pendingOutflowUsd: MoneyAmount;
+  pendingOutflowCount: number;
+}
+
+export interface LedgerSync {
+  syncedAt: string;
+  written: number;
 }
 
 export interface ClientBalance {
@@ -414,7 +439,7 @@ export interface Rate {
 }
 
 export type EscrowVerb = 'authorize' | 'charge' | 'capture' | 'void' | 'refund';
-export type EscrowAction = EscrowVerb | 'approve' | 'reject';
+export type EscrowAction = EscrowVerb | 'approve' | 'reject' | 'reclaim';
 export type EscrowActionStatus = 'awaitingSignature' | 'signing' | 'submitted' | 'confirmed' | 'reverted' | 'failed' | 'superseded' | 'dropped';
 
 export interface EscrowCreateInput {
@@ -453,7 +478,7 @@ export interface EscrowDeal {
   availableActions: EscrowAction[];
   sender: { clientId: ClientId };
   receiver: { clientId: ClientId };
-  onchainEscrowUrl?: string;
+  onchainEscrowUrl: string;
   description?: string | null;
   completionConditions?: string | null;
   token: string;
@@ -488,10 +513,24 @@ export interface Tokens {
   userId: ClientId;
 }
 
+export interface TransferPolicy {
+  allowFiat: boolean;
+  allowCrypto: boolean;
+  allowThirdParty: boolean;
+  allowEscrowThirdParty: boolean;
+  allowSwap: boolean;
+  allowPartnerGroupPayments: boolean;
+  dualApproval: boolean;
+  isFrozen: boolean;
+  recoveryModeActivated: boolean;
+}
+
+export type ClientStatus = 'provisioning' | 'ready' | 'failed';
+
 export interface Client {
   id: ClientId;
-  status: string;
-  name?: string;
+  status: ClientStatus;
+  name?: string | null;
   email?: string | null;
   phone?: string | null;
   kybStatus?: string;
@@ -501,6 +540,7 @@ export interface Client {
   baseSmartWallet?: Hex | null;
   failure?: { code: string; message: string; retriable: boolean } | null;
   pollUrl?: string | null;
+  transferPolicy?: TransferPolicy | null;
   [field: string]: unknown;
 }
 
@@ -512,17 +552,101 @@ export interface ClientCreateInput {
 
 export type ConnectAction = 'link' | 'sign' | 'verify';
 
-export interface ConnectSessionCreateInput {
-  action: ConnectAction;
-  payoutId?: string;
-  clientId?: ClientId | string;
-  redirectUri: string;
-}
+/** `sign` names the payout its holder approves, `verify` the linked individual; neither field is accepted on another action. */
+export type ConnectSessionInput =
+  | { action: 'link'; redirectUri: string }
+  | { action: 'sign'; payoutId: string; redirectUri: string }
+  | { action: 'verify'; clientId: ClientId; redirectUri: string };
 
 export interface ConnectSession {
   url: string;
   state: string;
   expiresAt: string;
+}
+
+export interface Contact {
+  id: string;
+  name: string;
+  icon?: string | null;
+  isExternal: boolean;
+  createdAt: string;
+  lastUsedAt?: string | null;
+  email?: string | null;
+  address?: Record<string, unknown> | null;
+  bank?: Record<string, unknown> | null;
+  crypto?: { chain?: string | null; token?: string | null; address: string } | null;
+  userId?: string | null;
+}
+
+export interface ContactBlocker {
+  code: string;
+  message: string;
+  field?: string | null;
+}
+
+export interface ContactCapabilityOption {
+  bankId?: string | null;
+  method: string;
+  currency: string;
+  available: boolean;
+  minAmount: MoneyAmount;
+  maxAmount?: MoneyAmount | null;
+  feeBps?: number;
+  fixedFee?: MoneyAmount | null;
+  purposeRequired?: boolean;
+  memoRequired?: boolean;
+  documentsRequired?: boolean;
+  blockers?: ContactBlocker[];
+}
+
+export interface ContactCapabilities {
+  contactId: string;
+  available: boolean;
+  options?: ContactCapabilityOption[];
+  blockers?: ContactBlocker[];
+}
+
+/** A bank transfer into a virtual account, or, without `bankId`, a faucet transfer to the main wallet or to the sub account in `accountId`. */
+export type SandboxDepositInput =
+  | { amount: MoneyAmount; bankId: string; remitter?: string; paymentReference?: string; token?: never; accountId?: never }
+  | { amount: MoneyAmount; token?: 'USDC' | 'EURC' | 'RD' | 'USDC_ARB'; accountId?: AccountId; bankId?: never; remitter?: never; paymentReference?: never };
+
+export interface SandboxCredit {
+  depositId: string;
+  status: PayoutStatus;
+  token: string;
+  amount: MoneyAmount;
+  currency: string;
+  idempotencyKey: string;
+  payinId?: string | null;
+  transactionId?: string | null;
+  credited?: MoneyAmount | null;
+  fee?: MoneyAmount | null;
+  feeCurrency?: string | null;
+  rate?: MoneyAmount | null;
+  txHash?: string | null;
+  accountId?: AccountId | null;
+  pollUrl?: string | null;
+}
+
+export interface SandboxPayoutMove {
+  payoutId: string;
+  status: PayoutStatus;
+  amount: MoneyAmount;
+  currency: string;
+  idempotencyKey: string;
+  transactionId?: string | null;
+  txHash?: string | null;
+  refundTxHash?: string | null;
+  accountId?: AccountId | null;
+}
+
+export interface SandboxTreasury {
+  chainId: number;
+  address: Hex;
+  gasBalance: MoneyAmount;
+  maxCredit: MoneyAmount;
+  balances: { token: string; tokenAddress: Hex; balance: MoneyAmount }[];
 }
 
 export interface Page<Item> {

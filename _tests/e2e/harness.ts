@@ -1,28 +1,35 @@
-// Runs examples/*.ts against the live sandbox as child processes and inspects the result through the SDK.
+// Shared by the sandbox e2e suites: credentials, running examples/*.ts as child processes, and balance checks through the SDK.
 // Credentials come from the environment or ./.env: HEVN_EMAIL, and HEVN_KEY_PEM as a path or an inline PEM.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { TestContext } from 'node:test';
 import { promisify } from 'node:util';
 
-import { DeveloperKey, Hevn, pollUntil, type Client, type ClientId } from '../../src/index.ts';
+import { DeveloperKey, Hevn, HevnApiError, pollUntil, type HevnAccount, type SandboxCredit } from '../../src/index.ts';
 
 const run = promisify(execFile);
+const dotenv = existsSync('.env') ? readFileSync('.env', 'utf8') : '';
 
 export interface Sandbox {
   keyPath: string;
   email: string;
 }
 
+/** One setting of the run, from the environment or a `NAME=value` line of ./.env. */
+export function setting(name: string): string | undefined {
+  const value = process.env[name] ?? dotenv.match(new RegExp(`^${name}=(.*)$`, 'm'))?.[1];
+  return value?.trim() || undefined;
+}
+
 /** The sandbox credentials, or a skip reason when they are missing. An inline PEM is written to a temp file so examples can use `DeveloperKey.fromEnv()`. */
 export function sandbox(): Sandbox | string {
-  const dotenv = existsSync('.env') ? readFileSync('.env', 'utf8') : '';
   const source = process.env.HEVN_KEY_PEM ?? dotenv;
   const inline = source.match(/-----BEGIN [A-Z ]+-----[\s\S]+?-----END [A-Z ]+-----/)?.[0];
-  const path = (process.env.HEVN_KEY_PEM ?? dotenv.match(/^HEVN_KEY_PEM=([^\n]*)/m)?.[1])?.trim();
-  const email = process.env.HEVN_EMAIL ?? dotenv.match(/^HEVN_EMAIL=(.+)$/m)?.[1]?.trim();
+  const path = setting('HEVN_KEY_PEM');
+  const email = setting('HEVN_EMAIL');
   if (!email || (!inline && !(path && existsSync(path)))) return 'HEVN_KEY_PEM and HEVN_EMAIL are required for the sandbox e2e';
   if (!inline) return { keyPath: path!, email };
   const keyPath = join(mkdtempSync(join(tmpdir(), 'dapi-e2e-')), 'key.pem');
@@ -30,21 +37,14 @@ export function sandbox(): Sandbox | string {
   return { keyPath, email };
 }
 
-export function connect(env: Sandbox): Hevn {
-  return Hevn.connect({ key: DeveloperKey.fromFile(env.keyPath), email: env.email });
+export function session(env: Sandbox): Hevn {
+  return new Hevn({ key: DeveloperKey.fromFile(env.keyPath), email: env.email });
 }
 
 /** Runs `node examples/<name>.ts ...args` and returns its stdout; a non-zero exit fails with the example's output attached. */
 export async function example(env: Sandbox, name: string, args: string[] = []): Promise<string> {
   const { code, output } = await spawnExample(env, name, args);
   if (code !== 0) assert.fail(`examples/${name}.ts failed\n${output}`);
-  return output;
-}
-
-/** Runs an example that is expected to refuse, and returns its output; any other exit code fails. */
-export async function exampleRefusal(env: Sandbox, name: string, args: string[], exitCode: number): Promise<string> {
-  const { code, output } = await spawnExample(env, name, args);
-  assert.equal(code, exitCode, `examples/${name}.ts exited ${code}, expected ${exitCode}\n${output}`);
   return output;
 }
 
@@ -70,43 +70,45 @@ export function field(output: string, pattern: RegExp): string {
   return value;
 }
 
-/** The first `count` ready clients from `GET /clients`; the run reuses them instead of creating new ones. */
-export async function existingClients(hevn: Hevn, count = 2): Promise<Client[]> {
-  const { items } = await hevn.clients.list({ limit: 50 });
-  const ready = items.filter((client) => client.status === 'ready' && client.baseSmartWallet);
-  assert.ok(ready.length >= count, `need ${count} ready clients in the sandbox, found ${ready.length}`);
-  return ready.slice(0, count);
+/** An amount in micro-units, so that sums and deltas compare exactly. */
+export function micro(amount: string | number | null | undefined): number {
+  return Math.round(Number(amount ?? 0) * 1e6);
 }
 
-/** Tops the integrator's own wallet up from the faucet when it holds less than `atLeast` USDC: escrow refunds are paid from it. */
-export async function fundOwnWallet(hevn: Hevn, atLeast: number): Promise<void> {
-  const me = await hevn.me();
-  if ((await usdc(hevn, me.clientId!)) >= atLeast * 1e6) return;
-  const idempotencyKey = `e2e-operator-${Date.now()}`; // one key, so a repeated 202 resumes the same credit
-  await pollUntil(
-    () => me.sandbox.deposit<{ status: string }>({ amount: '1.00', token: 'USDC' }, { idempotencyKey }),
-    (credit) => credit.status !== 'submitted',
-    { deadlineMs: 180_000 },
-  );
+/** Repeats one sandbox credit with its own `Idempotency-Key` while it answers `submitted`, slowly: each call counts against 60 money calls an hour. */
+export function settled<Credit extends { status: SandboxCredit['status'] }>(credit: () => Promise<Credit>): Promise<Credit> {
+  return pollUntil(credit, (seen) => seen.status !== 'submitted', { deadlineMs: 240_000, firstMs: 5_000, capMs: 20_000 });
 }
 
-interface Balance {
-  accounts: { account: string; balance: string }[];
+/** USDC on the account's main wallet, in micro-units. */
+export async function usdc(account: HevnAccount): Promise<number> {
+  const balance = await account.balance();
+  return micro(balance.accounts.find((row) => row.account === 'USDC' && !row.accountId)?.balance);
 }
 
-/** USDC balance in micro-units, so that deltas compare exactly. */
-export async function usdc(hevn: Hevn, clientId: ClientId): Promise<number> {
-  const balance = await hevn.actingAs(clientId).clients.balance<Balance>();
-  return Math.round(Number(balance.accounts.find((row) => row.account === 'USDC')?.balance ?? 0) * 1e6);
-}
-
-/** Waits until the client's USDC balance moves by `delta` (USDC) from `before`, then returns the actual move. */
-export async function usdcChange(hevn: Hevn, clientId: ClientId, before: number, delta: number): Promise<number> {
+/** Waits until the main wallet's USDC balance moves by `delta` (USDC) from `before`, then returns the actual move. */
+export async function usdcChange(account: HevnAccount, before: number, delta: number): Promise<number> {
   const target = before + Math.round(delta * 1e6);
   const after = await pollUntil(
-    () => usdc(hevn, clientId),
+    () => usdc(account),
     (seen) => seen === target,
     { firstMs: 2_000, deadlineMs: 180_000 },
-  ).catch(() => usdc(hevn, clientId));
+  ).catch(() => usdc(account));
   return (after - before) / 1e6;
+}
+
+/** Skips the running step with a reason unless `value` is there: the steps of one scenario build on each other. */
+export function need<Value>(t: TestContext, value: Value | null | undefined, why: string): value is Value {
+  if (value !== null && value !== undefined) return true;
+  t.skip(why);
+  return false;
+}
+
+/** An assert.rejects matcher for one API refusal. */
+export function refusal(status: number, code: string): (error: unknown) => boolean {
+  return (error) => {
+    assert.ok(error instanceof HevnApiError, `expected ${status} ${code}, got ${String(error)}`);
+    assert.deepEqual([error.status, error.code], [status, code], error.message);
+    return true;
+  };
 }

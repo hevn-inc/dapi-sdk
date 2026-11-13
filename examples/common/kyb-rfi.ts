@@ -1,10 +1,10 @@
 import { readFileSync } from 'node:fs';
 
-import { DeveloperKey, Hevn, pollUntil } from '../src/index.ts';
+import { DeveloperKey, Hevn, pollUntil } from '../../src/index.ts';
 
 const [clientId, papers = 'examples/papers/sample.pdf'] = process.argv.slice(2);
 if (!clientId) {
-  console.error('usage: node examples/kyb-rfi.ts <cl_…> [paper.pdf]   # after onboard.ts');
+  console.error('usage: node examples/common/kyb-rfi.ts <cl_…> [paper.pdf]   # after onboard.ts');
   process.exit(1);
 }
 
@@ -14,11 +14,11 @@ interface Kyb {
   document: { company: { legalName: string }; people: ({ key?: string } & Record<string, unknown>)[]; documents: { slot: string; uploadId: string }[] };
 }
 
-const hevn = Hevn.connect({ key: DeveloperKey.fromEnv(), email: process.env.HEVN_EMAIL ?? '' });
-const client = hevn.actingAs(clientId);
+const hevn = new Hevn({ key: DeveloperKey.fromEnv(), email: process.env.HEVN_EMAIL ?? '' });
+const client = hevn.clients.client(clientId);
 const decided = () =>
   pollUntil(
-    () => client.clients.kyb<Kyb>(),
+    () => client.kyb.read<Kyb>(),
     (seen) => seen.status !== 'pending',
   );
 
@@ -42,7 +42,7 @@ const { id: uploadId } = await client.documents.upload<{ id: string }>({
 });
 // `people` replaces the roster, so write back the people HEVN holds with only Jane's paper changed.
 const people = rfi.document.people.map((person) => (person.key === 'jane' ? { ...person, documents: [{ slot: 'proof_of_address', uploadId }] } : person));
-await client.clients.submitKyb({ people });
+await client.kyb.submit({ people });
 
 // A value the reviewer cannot read off a paper is written onto that upload by hand. These keys are snake_case.
 const certificate = rfi.document.documents.find((paper) => paper.slot === 'certificate_of_incorporation');
@@ -53,7 +53,7 @@ await client.documents.content(certificate.uploadId, {
 console.log('kyb answered', 'proof_of_address', uploadId, 'certificate_of_incorporation', certificate.uploadId);
 
 // Completing again files the next attempt.
-const again = await client.clients.completeKyb<{ applicationId: string; status: string; attemptNo: number }>();
+const again = await client.kyb.complete<{ applicationId: string; status: string; attemptNo: number }>();
 console.log('kyb resubmitted', again.applicationId, again.status, again.attemptNo);
 
 if (hevn.environment.name === 'sandbox') await client.sandbox.kybStatus({ status: 'approved' });

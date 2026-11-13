@@ -374,7 +374,7 @@ describe('IntentVerifier.subAccount', () => {
 });
 
 describe('IntentVerifier.move', () => {
-  const asked = { sourceAccount: 'acc_sub1', destinationAccount: 'USDC' };
+  const asked = { sourceAccount: 'acc_sub1', destinationAccount: 'USDC' } as const;
 
   it('accepts a move that names both accounts, one for one and without a fee', () => {
     assert.deepEqual(verifier().move(moveSwap(), asked), moveSwap());
