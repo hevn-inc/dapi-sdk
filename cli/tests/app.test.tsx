@@ -6,6 +6,7 @@ import { DemoBackend } from '../fixtures/demo.ts';
 import { Commands } from '../src/commands.ts';
 import { Amount, Desk, Failure, type AccountRow } from '../src/desk.ts';
 import { Launch } from '../src/launch.tsx';
+import { Orders } from '../src/screens/send.tsx';
 import { Flow, Money } from '../src/money.ts';
 import { Terminal } from '../src/terminal.ts';
 import { Stage } from './stage.tsx';
@@ -160,7 +161,7 @@ describe('signing through the real SDK', () => {
     await stage.wait(300);
     assert.match(stage.frame(), /Refused to sign \(debit_mismatch\)/);
     assert.match(stage.frame(), /✗ Verify and sign\s+nothing was signed/);
-    assert.equal(stage.backend.calls.filter((call) => call.path.endsWith('/confirm')).length, 0);
+    assert.equal(stage.confirms(), 0);
     stage.backend.script.debitAmount = undefined;
     await stage.press('r');
     await stage.wait(300);
@@ -178,7 +179,7 @@ describe('signing through the real SDK', () => {
     await stage.press(enter);
     await stage.wait(300);
     assert.match(stage.frame(), /Refused to sign \(authorization_kind\)/);
-    assert.equal(stage.backend.calls.filter((call) => call.path.endsWith('/confirm')).length, 0);
+    assert.equal(stage.confirms(), 0);
     stage.close();
   });
 
@@ -209,7 +210,7 @@ describe('signing through the real SDK', () => {
     await stage.wait(300);
     assert.match(stage.frame(), /Signed as\s+Sent without a signature/);
     assert.match(stage.frame(), /Booked terms differ: quote\.fromAmount is 41, expected 40/);
-    assert.equal(stage.backend.calls.filter((call) => call.path.endsWith('/confirm')).length, 0);
+    assert.equal(stage.confirms(), 0);
     stage.close();
   });
 
@@ -300,7 +301,7 @@ describe('signing through the real SDK', () => {
     await stage.type('40');
     await stage.press(enter, enter, enter);
     await stage.wait(200);
-    assert.match(stage.frame(), /THIS SUB ACCOUNT HAS NO BANK ACCOUNT YET/);
+    assert.match(stage.frame(), /THIS SUB ACCOUNT HAS NO BANK ACCOUNT FOR THIS PAYMENT/);
     assert.doesNotMatch(stage.frame(), /REVIEW/);
     await stage.press(enter);
     assert.equal(stage.backend.sent('/payouts').length + stage.backend.sent('/payouts/preview').length, 0);
@@ -318,12 +319,37 @@ describe('signing through the real SDK', () => {
     await assert.rejects(book('acc_inv1042', 'bnk_eu', 'k2'), { status: 409, code: 'payout_bank_mismatch' });
     await assert.rejects(book('USDC', 'bnk_usacc_inv1042', 'k3'), { status: 409, code: 'payout_bank_mismatch' });
     assert.equal((await book('acc_inv1042', 'bnk_usacc_inv1042', 'k4')).status, 'awaitingSignature');
-    assert.equal((await book('USDC', undefined, 'k5')).status, 'awaitingSignature');
+    await assert.rejects(book('USDC', undefined, 'k5'), { status: 422, code: 'payout_bank_required' });
+    await assert.rejects(book('USDC', 'bnk_nope', 'k6'), { status: 400, code: 'invalid_request' });
+    assert.equal((await book('USDC', 'bnk_eu', 'k7')).status, 'awaitingSignature');
+    await assert.rejects(book('USDC', 'bnk_us', 'k7'), { status: 409, code: 'idempotency_key_reused' });
     assert.match(
       Failure.line(new HevnApiError(422, DemoBackend.refusal('payout_bank_required', 'x'))),
-      /^A bank payout from this account must go through a bank account opened on it \(payout_bank_required, HTTP 422\)$/,
+      /^A payout to a bank recipient must name the bank account it goes through \(payout_bank_required, HTTP 422\)$/,
     );
-    assert.match(Failure.line(new HevnApiError(409, DemoBackend.refusal('payout_bank_mismatch', 'x'))), /belongs to another of your accounts/);
+    assert.match(Failure.line(new HevnApiError(409, DemoBackend.refusal('payout_bank_mismatch', 'x'))), /opened on another of your accounts/);
+    const faucet = new HevnApiError(409, {
+      error: { code: 'sandbox_faucet_balance_too_high', message: 'x', details: { balance: '3', threshold: '1', token: 'USDC' } },
+    });
+    assert.match(Failure.line(faucet), /only while your accounts hold less than 1 USDC together/);
+    const limit = new HevnApiError(409, {
+      error: { code: 'sandbox_account_limit_exceeded', message: 'The sandbox opens at most 20 sub accounts per account; this account already has 20.' },
+    });
+    assert.match(
+      Failure.line(limit),
+      /^The sandbox opens at most 20 sub accounts per account; this account already has 20\. \(sandbox_account_limit_exceeded, HTTP 409\)$/,
+    );
+    const busy = new HevnApiError(409, {
+      error: { code: 'conflict', message: 'Retry the identical call, or use a new key for a different one.', details: { retryable: true } },
+    });
+    assert.match(
+      Failure.line(busy),
+      /^Retry the identical call, or use a new key for a different one\. The same request can be retried\. \(conflict, HTTP 409\)$/,
+    );
+    const provider = new HevnApiError(503, {
+      error: { code: 'provider_unavailable', message: 'The balance could not be read.', details: { retryable: true } },
+    });
+    assert.match(Failure.line(provider), /The same request can be retried\. \(provider_unavailable, HTTP 503\)$/);
   });
 
   it('will not offer to sign a bank payout that could not be priced', async () => {
@@ -339,22 +365,185 @@ describe('signing through the real SDK', () => {
     stage.close();
   });
 
-  it('rejects a typed comma visibly, takes a pasted grouped amount, and stops an amount above the balance', async () => {
+  it('rejects any comma visibly, typed or pasted, and stops an amount above the balance', async () => {
     const stage = await Stage.open({ start: { section: 'send' } });
     await stage.press(...TO_SUB, enter);
     await stage.type('1,5');
-    assert.match(stage.frame(), /That key was not entered/);
+    assert.match(stage.frame(), /That was not entered\. Use digits and a dot for decimals, no commas/);
     assert.match(stage.frame(), /Amount in USDC\s+15/);
     await stage.press(Stage.KEYS.backspace, Stage.KEYS.backspace);
-    await stage.press('1,250.50');
-    assert.match(stage.frame(), /Amount in USDC\s+1,250\.50/);
-    await stage.type('999');
-    assert.match(stage.frame(), /Amount in USDC\s+1,250\.50999/);
-    await stage.press(Stage.KEYS.backspace, Stage.KEYS.backspace, Stage.KEYS.backspace, Stage.KEYS.backspace, Stage.KEYS.backspace, Stage.KEYS.backspace);
-    await stage.type('99999');
+    await stage.press('1,250');
+    assert.match(stage.frame(), /That was not entered/);
+    assert.doesNotMatch(stage.frame(), /Amount in USDC\s+1,?250/);
+    await stage.type('99999999');
     assert.match(stage.frame(), /The account holds only 48,210\.55/);
     await stage.press(enter);
     assert.equal(stage.backend.calls.filter((call) => call.path === '/swaps/preview').length, 0);
+    stage.close();
+  });
+});
+
+describe('unresolved payments', () => {
+  it('keeps the outcome unknown when a retry fails before confirm, then shows the real status of the same payment', async () => {
+    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.confirms.push('drop') });
+    await stage.toSigning(TO_SUB, '25');
+    await stage.press(enter);
+    await stage.wait(300);
+    assert.match(stage.frame(), /Outcome unknown/);
+    stage.backend.script.opens.push([503, DemoBackend.refusal('service_unavailable', 'Try again shortly')]);
+    await stage.press('r');
+    await stage.wait(300);
+    assert.match(stage.frame(), /Outcome unknown/);
+    assert.match(stage.frame(), /Last answer: Try again shortly/);
+    assert.doesNotMatch(stage.frame(), /nothing was signed|Nothing was signed|back to review/);
+    await stage.press(escape, enter);
+    assert.match(stage.frame(), /RECEIPT · MOVE BETWEEN YOUR ACCOUNTS/);
+    assert.equal(stage.desk.pending?.idempotencyKey, stage.backend.sent('/swaps')[0].idempotencyKey);
+    stage.backend.script.opens.push([409, { error: { code: 'already_funded', message: 'Already funded', details: { transactionHash: '0xf00d' } } }]);
+    await stage.press('r');
+    await stage.wait(300);
+    assert.match(stage.frame(), /● Settled/);
+    assert.match(stage.frame(), /Signed as\s+Signed in an earlier attempt of this same payment/);
+    assert.match(stage.frame(), /Transaction\s+0xf00d/);
+    assert.equal(stage.desk.pending, null);
+    stage.close();
+  });
+
+  it('labels a replay of a payment whose confirm answer was lost as signed earlier and never confirms twice', async () => {
+    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.confirms.push('lost') });
+    await stage.toSigning(TO_SUB, '25');
+    await stage.press(enter);
+    await stage.wait(300);
+    assert.match(stage.frame(), /Outcome unknown/);
+    await stage.press('r');
+    await stage.wait(600);
+    assert.match(stage.frame(), /● Settled/);
+    assert.match(stage.frame(), /Signed as\s+Signed in an earlier attempt of this same payment/);
+    assert.doesNotMatch(stage.frame(), /Sent without a signature/);
+    assert.equal(stage.confirms(), 1);
+    assert.equal(stage.backend.balanceOf('acc_inv1042'), '12505.00');
+    stage.close();
+  });
+
+  it('shows an accepted payment that settles slowly as submitted and follows it with one loop', async () => {
+    const stage = await Stage.open({ start: { section: 'send' }, demo: { readsToSettle: 4 } });
+    await stage.toSigning(TO_SUB, '25');
+    await stage.press(enter);
+    await stage.wait(250);
+    assert.match(stage.frame(), /Submitted, still settling/);
+    assert.match(stage.frame(), /Settle\s+still settling/);
+    assert.doesNotMatch(stage.frame(), /Outcome unknown/);
+    await stage.wait(900);
+    assert.match(stage.frame(), /● Settled/);
+    assert.equal(stage.confirms(), 1);
+    assert.equal(stage.backend.calls.filter((call) => call.method === 'GET' && call.path.startsWith('/swaps/')).length, 4);
+    stage.close();
+  });
+
+  it('keeps the order through a resize below the minimum while it is being sent', async () => {
+    const stage = await Stage.open({ start: { section: 'send' }, demo: { delayMs: 120 } });
+    await stage.wait(600);
+    await stage.toSigning(TO_SUB, '25');
+    await stage.wait(300);
+    await stage.press(enter);
+    await stage.wait(60);
+    stage.resize(60, 18);
+    await stage.wait(150);
+    assert.match(stage.frame(), /needs a larger terminal/);
+    assert.match(stage.frame(), /A payment is in progress and is kept/);
+    stage.resize(120, 36);
+    await stage.wait(1500);
+    assert.match(stage.frame(), /RECEIPT · MOVE BETWEEN YOUR ACCOUNTS/);
+    assert.match(stage.frame(), /● Settled/);
+    assert.match(stage.frame(), new RegExp(`Request key\\s+${stage.backend.sent('/swaps')[0].idempotencyKey}`));
+    assert.deepEqual([stage.backend.sent('/swaps').length, stage.confirms()], [1, 1]);
+    stage.close();
+  });
+
+  it('asks before quitting with an unresolved payment and leaves its key behind on exit', async () => {
+    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.confirms.push('drop') });
+    await stage.toSigning(TO_SUB, '25');
+    await stage.press(enter);
+    await stage.wait(300);
+    const key = String(stage.backend.sent('/swaps')[0].idempotencyKey);
+    await stage.press('q');
+    assert.match(stage.frame(), /A payment is not resolved yet/);
+    assert.match(stage.frame(), new RegExp(`Request key ${key}`));
+    await stage.press('n');
+    assert.match(stage.frame(), /Outcome unknown/);
+    await stage.press(Stage.KEYS.ctrlC);
+    assert.match(stage.frame(), /A payment is not resolved yet/);
+    await stage.press('y');
+    assert.deepEqual(stage.desk.farewell(), [
+      'An unresolved payment was left open: 25.00 USDC from Main account to investor-1042 (USDC). A signature was posted and its outcome is unknown.',
+      `Request key: ${key}`,
+      'Check Activity before sending it again.',
+    ]);
+    stage.close();
+  });
+
+  it('has nothing to say on exit when no payment is open', async () => {
+    const stage = await Stage.open({ start: { section: 'send' } });
+    await stage.toSigning(TO_SUB, '25');
+    await stage.press(enter);
+    await stage.wait(300);
+    assert.deepEqual(stage.desk.farewell(), []);
+    stage.close();
+  });
+});
+
+describe('bank accounts', () => {
+  it('stops a bank payout from the main account that has no bank account to go through', async () => {
+    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => (backend.script.capabilityBank = null) });
+    await stage.press(...TO_BANK, enter);
+    await stage.type('4200.5');
+    await stage.press(enter, enter, enter);
+    await stage.wait(200);
+    assert.match(stage.frame(), /THE MAIN ACCOUNT HAS NO BANK ACCOUNT FOR THIS PAYMENT/);
+    await stage.press(enter);
+    assert.equal(stage.backend.sent('/payouts').length + stage.backend.sent('/payouts/preview').length, 0);
+    stage.close();
+  });
+
+  it('reports a failed read of a sub account’s bank accounts as an error, not as having none', async () => {
+    const stage = await Stage.open({
+      start: { section: 'send', intent: 'acc_inv1042' },
+      prepare: (backend) => backend.script.banks.push([502, DemoBackend.refusal('internal_error', 'Upstream is down')]),
+    });
+    await stage.press(down, down, enter);
+    await stage.type('40');
+    await stage.press(enter, enter, enter);
+    await stage.wait(200);
+    assert.match(stage.frame(), /COULD NOT LOAD/);
+    assert.match(stage.frame(), /Upstream is down/);
+    assert.doesNotMatch(stage.frame(), /NO BANK ACCOUNT/);
+    stage.close();
+  });
+
+  it('scopes bank details to the account: the main account never shows a sub account’s', async () => {
+    const stage = await Stage.open({ start: { section: 'deposit', intent: 'USDC' } });
+    await stage.wait(150);
+    assert.match(stage.frame(), /Account number\s+9800417265/);
+    assert.doesNotMatch(stage.frame(), /ACME-1042/);
+    const { accounts } = await stage.desk.holdings();
+    const main = await stage.desk.banks(accounts[0]);
+    const sub = await stage.desk.banks(accounts.find((row) => row.ref === 'acc_inv1042')!);
+    assert.deepEqual(
+      main.map((rail) => [rail.id, rail.accountId]),
+      [
+        ['bnk_us', null],
+        ['bnk_eu', null],
+        [null, null],
+      ],
+    );
+    assert.deepEqual(
+      sub.map((rail) => [rail.product, rail.opened, rail.id]),
+      [
+        ['us', true, 'bnk_usacc_inv1042'],
+        ['eu', false, null],
+        ['uk', false, null],
+      ],
+    );
     stage.close();
   });
 });
@@ -496,7 +685,7 @@ describe('rules and helpers', () => {
     assert.equal(Money.sum(['0.1', '0.2', '-0.05']), '0.25');
     assert.equal(Money.typed('12', '.'), '12.');
     assert.equal(Money.typed('1', ','), null);
-    assert.equal(Money.typed('', '1,250.50'), '1250.50');
+    assert.equal(Money.typed('', '1,250.50'), null);
     assert.equal(Money.typed('', '1,25'), null);
     assert.equal(Money.typed('12.123456', '7'), null);
     assert.equal(Money.portion('100.50', 1, 2), '50.25');
@@ -514,12 +703,24 @@ describe('rules and helpers', () => {
     assert.throws(() => Launch.settings({ HEVN_ENV: 'prod', HEVN_EMAIL: 'a@b.co' }), /HEVN_ENV must be sandbox or production, not "prod"/);
     assert.throws(() => Launch.settings({}), /HEVN_EMAIL is not set/);
     assert.deepEqual(Launch.settings({ HEVN_EMAIL: 'a@b.co', HEVN_API_URL: 'http://localhost:8010/dapi/v1', HEVN_PRIVY_APP_ID: 'x' }), {
-      environment: 'sandbox',
       email: 'a@b.co',
       overrides: ['API', 'signing app'],
     });
     assert.equal(Launch.envFile(['--no-motion']), null);
     assert.throws(() => Launch.envFile(['--env-file', './no-such-file.env']), /does not exist/);
+    assert.throws(() => Launch.envFile(['--env-file=./.env']), /Unknown option --env-file=/);
+    assert.throws(() => Launch.envFile(['--prod']), /Unknown option --prod/);
+  });
+
+  it('claims the destination only where it is pinned and sizes the prompt for wrapped rows', () => {
+    assert.match(
+      Orders.guarantee({ kind: 'move', source: main, destination: sub, amount: '5', quote }),
+      /debits exactly 5\.00 USDC from this account to the destination above\.$/,
+    );
+    assert.match(Orders.guarantee({ kind: 'payout', source: sub, contact: bank, amount: '5', estimate }), /debits exactly 5\.00 USDC from this account\.$/);
+    assert.match(Orders.guarantee({ kind: 'payout', source: main, contact: bank, amount: '5', estimate }), /as quoted by HEVN/);
+    assert.equal(Orders.height(['title'], [['To', 'x'.repeat(10)]], 40), 8);
+    assert.equal(Orders.height(['title'.repeat(20)], [['To', 'x'.repeat(60)]], 40), 12);
   });
 
   it('ranks palette matches and reads terminal capabilities from the environment', () => {

@@ -8,7 +8,7 @@ export interface DemoOptions {
   production?: boolean;
   now?: () => number;
   delayMs?: number;
-  confirmsToSettle?: number;
+  readsToSettle?: number;
   confirmDeadlineMs?: number;
   unverified?: boolean;
   overrides?: string[];
@@ -27,12 +27,13 @@ type Handler = (call: DemoCall, match: RegExpMatchArray) => Answer;
 interface DemoPayment {
   id: string;
   kind: 'payouts' | 'swaps';
+  terms: string;
   source: string;
   destination?: string;
   amount: string;
   counterparty: string;
-  status: string;
-  confirms: number;
+  status: 'awaitingSignature' | 'submitted' | 'settled';
+  reads: number;
   transactionHash: string;
 }
 
@@ -45,12 +46,14 @@ export class DemoBackend {
   readonly calls: DemoCall[] = [];
   readonly script: {
     opens: Answer[];
-    confirms: (Answer | 'drop')[];
+    confirms: (Answer | 'drop' | 'lost')[];
     previews: Answer[];
     authorization?: 'debit' | 'intent' | 'none';
     debitAmount?: string;
     quoteAmount?: string;
-  } = { opens: [], confirms: [], previews: [] };
+    capabilityBank?: string | null;
+    banks: Answer[];
+  } = { opens: [], confirms: [], previews: [], banks: [] };
   readonly environment: Environment;
   readonly now: () => number;
   readonly main: Record<string, string> = { USDC: '48210.55', EURC: '9120.00', RD: '2500.00' };
@@ -248,6 +251,23 @@ export class DemoBackend {
     };
   }
 
+  private banks(accountId?: string | null): Answer {
+    if (accountId === undefined || accountId === null)
+      return [200, { rails: [...this.rails(), ...this.subs.flatMap((account) => this.rails(String(account.accountId)).filter((rail) => rail.opened))] }];
+    if (!this.subs.some((account) => account.accountId === accountId)) return [404, DemoBackend.refusal('account_not_found', 'No such account')];
+    return [200, { rails: this.rails(accountId).filter((rail) => rail.opened) }];
+  }
+
+  private bankProblem(source: string, bankId: unknown): Answer | null {
+    if (!bankId) return [422, DemoBackend.refusal('payout_bank_required', 'bankId is required for a payout to a bank contact')];
+    const [, { rails }] = this.banks() as [number, { rails: ReturnType<DemoBackend['rails']> }];
+    const bank = rails.find((rail) => rail.id === bankId);
+    if (!bank || bank.status !== 'active') return [400, DemoBackend.refusal('invalid_request', 'The bank account is unknown or not active')];
+    if ((bank.accountId ?? null) !== (source.startsWith('acc_') ? source : null))
+      return [409, DemoBackend.refusal('payout_bank_mismatch', 'The bank account was opened on another account')];
+    return null;
+  }
+
   private open(kind: 'payouts' | 'swaps', call: DemoCall): Answer {
     const scripted = this.script.opens.shift();
     if (scripted) return scripted;
@@ -260,28 +280,26 @@ export class DemoBackend {
     const contact = this.contacts.find((row) => row.id === body.contactId) as
       | { name: string; bank?: { currency: string }; crypto?: { address: `0x${string}` } }
       | undefined;
+    const refused = kind === 'payouts' && contact?.bank ? this.bankProblem(source, body.bankId) : null;
+    if (refused) return refused;
     const swap = kind === 'swaps' && !source.startsWith('acc_') && !destination?.startsWith('acc_');
-    if (kind === 'payouts' && contact?.bank) {
-      const account = source.startsWith('acc_') ? source : undefined;
-      const mine = this.rails(account).some((rail) => rail.id && rail.id === body.bankId);
-      if (account && !body.bankId) return [422, DemoBackend.refusal('payout_bank_required', 'bankId is required for a bank payout from an account')];
-      if (body.bankId && !mine) return [409, DemoBackend.refusal('payout_bank_mismatch', 'The bank account was opened on another account')];
-    }
-    const key = call.idempotencyKey ?? `auto-${this.#serial}`;
     this.#serial += 1;
+    const key = call.idempotencyKey ?? `auto-${this.#serial}`;
+    const terms = JSON.stringify([kind, source, destination, amount, body.contactId, body.bankId]);
     const payment = this.payments.get(key) ?? {
       id: `${kind === 'payouts' ? 'po' : 'sw'}_demo${this.#serial}`,
       kind,
+      terms,
       source,
       destination,
       amount,
       counterparty: contact?.name ?? destination ?? '',
       status: 'awaitingSignature',
-      confirms: 0,
+      reads: 0,
       transactionHash: `0x${String(this.#serial).padStart(4, '0')}${'9e3b7a1c'.repeat(7)}5d2f`,
     };
+    if (payment.terms !== terms) return [409, DemoBackend.refusal('idempotency_key_reused', 'This key already names another payment')];
     this.payments.set(key, payment);
-    const to = kind === 'swaps' ? (swap ? DemoBackend.FUNDING : this.walletOf(destination ?? '')) : (contact?.crypto?.address ?? DemoBackend.FUNDING);
     const quote =
       kind === 'swaps'
         ? this.swapQuote(source, destination ?? '', amount)
@@ -294,44 +312,39 @@ export class DemoBackend {
             feeAmount: contact?.bank ? '1.50' : '0',
           };
     const authorization = this.script.authorization ?? (swap ? 'intent' : 'debit');
+    const shared = {
+      id: payment.id,
+      kind: contact?.bank ? 'fiat' : 'onchain',
+      idempotencyKey: key,
+      quote,
+      contact: null,
+      sourceAccount: source,
+      destinationAccount: destination,
+    };
+    if (authorization === 'none' && payment.status === 'awaitingSignature') this.fund(payment, 'settled');
+    if (payment.status !== 'awaitingSignature') return [200, { ...shared, status: payment.status, approval: null, debit: null, intent: null }];
+    const to = kind === 'swaps' ? (swap ? DemoBackend.FUNDING : this.walletOf(destination ?? '')) : (contact?.crypto?.address ?? DemoBackend.FUNDING);
     const expiry = this.now() + 100_000;
     const described = {
       ...debit({ from: this.walletOf(source), to, token, amountAtomic: Decimal.toUnits(this.script.debitAmount ?? amount, 6) }),
       amount: this.script.debitAmount ?? amount,
     };
-    const terms =
+    const signable =
       authorization === 'debit'
         ? { ...signed(described, { expiry }), intent: null }
-        : authorization === 'intent'
-          ? {
-              approval: approval({ hash: IntentVerifier.replaySafeHash(DemoBackend.WALLET, this.environment.chainId, DIGEST), expiry }),
-              debit: null,
-              intent: { digest: DIGEST, settles: 'message_signature' },
-            }
-          : { approval: null, debit: null, intent: null };
-    if (authorization === 'none') this.settle(payment);
-    return [
-      201,
-      {
-        id: payment.id,
-        kind: contact?.bank ? 'fiat' : 'onchain',
-        status: authorization === 'none' ? 'settled' : 'awaitingSignature',
-        idempotencyKey: key,
-        authorization: authorization === 'none' ? 'debit' : authorization,
-        ...terms,
-        quote,
-        contact: null,
-        sourceAccount: source,
-        destinationAccount: destination,
-      },
-    ];
+        : {
+            approval: approval({ hash: IntentVerifier.replaySafeHash(DemoBackend.WALLET, this.environment.chainId, DIGEST), expiry }),
+            debit: null,
+            intent: { digest: DIGEST, settles: 'message_signature' },
+          };
+    return [201, { ...shared, status: 'awaitingSignature', authorization, ...signable }];
   }
 
-  private settle(payment: DemoPayment): void {
-    if (payment.status === 'settled') return;
-    payment.status = 'settled';
+  private fund(payment: DemoPayment, status: 'submitted' | 'settled'): void {
+    payment.status = status;
     this.shift(payment.source, `-${payment.amount}`);
     if (payment.destination) this.shift(payment.destination, payment.amount);
+    const account = payment.source.startsWith('acc_') ? payment.source : undefined;
     this.rows.unshift(
       this.row(
         payment.kind === 'payouts' ? 'payout' : 'move',
@@ -340,27 +353,29 @@ export class DemoBackend {
         payment.counterparty,
         new Date(this.now()).toISOString(),
         'success',
-        payment.source.startsWith('acc_') ? payment.source : undefined,
+        account,
       ),
     );
   }
 
-  private confirm(id: string, call: DemoCall): Answer {
+  private confirm(kind: string, id: string, call: DemoCall): Answer {
     const scripted = this.script.confirms.shift();
     if (scripted === 'drop') throw new TypeError('fetch failed');
-    if (scripted) return scripted;
+    if (scripted && scripted !== 'lost') return scripted;
     const payment = [...this.payments.values()].find((row) => row.id === id);
     if (!payment || !call.body?.signature) return [404, DemoBackend.refusal('not_found', 'No such payment')];
-    payment.confirms += 1;
-    if (payment.confirms > (this.options.confirmsToSettle ?? 0)) this.settle(payment);
-    return [200, { id, status: payment.status === 'settled' ? 'settled' : 'submitted', transactionHash: payment.transactionHash }];
+    if (payment.status !== 'awaitingSignature') return [409, DemoBackend.refusal(`${kind.slice(0, -1)}_not_confirmable`, 'This payment was already confirmed')];
+    this.fund(payment, 'submitted');
+    if (scripted === 'lost') throw new TypeError('fetch failed');
+    return [200, { id, status: 'submitted', transactionHash: payment.transactionHash, pollUrl: `${this.environment.apiUrl}/${kind}/${id}` }];
   }
 
   private read(id: string): Answer {
     const payment = [...this.payments.values()].find((row) => row.id === id);
-    return payment
-      ? [200, { id, status: payment.status, transactionHash: payment.transactionHash, createdAt: new Date(this.now()).toISOString() }]
-      : [404, DemoBackend.refusal('not_found', 'No such payment')];
+    if (!payment) return [404, DemoBackend.refusal('not_found', 'No such payment')];
+    payment.reads += 1;
+    if (payment.status === 'submitted' && payment.reads >= (this.options.readsToSettle ?? 1)) payment.status = 'settled';
+    return [200, { id, status: payment.status, transactionHash: payment.transactionHash, createdAt: new Date(this.now()).toISOString() }];
   }
 
   private table(): [string, RegExp, Handler][] {
@@ -431,7 +446,7 @@ export class DemoBackend {
           return [201, opened];
         },
       ],
-      ['GET', /^\/banks$/, () => [200, { rails: this.rails() }]],
+      ['GET', /^\/banks$/, ({ path }) => this.script.banks.shift() ?? this.banks(new URLSearchParams(path.split('?')[1]).get('accountId'))],
       [
         'GET',
         /^\/banks\/(\w+)$/,
@@ -473,7 +488,7 @@ export class DemoBackend {
           ],
       ],
       ['POST', /^\/(payouts|swaps)$/, (call, match) => this.open(match[1] as 'payouts' | 'swaps', call)],
-      ['POST', /^\/(?:payouts|swaps)\/(\w+)\/confirm$/, (call, match) => this.confirm(match[1], call)],
+      ['POST', /^\/(payouts|swaps)\/(\w+)\/confirm$/, (call, match) => this.confirm(match[1], match[2], call)],
       ['GET', /^\/(?:payouts|swaps)\/(\w+)$/, (_, match) => this.read(match[1])],
       ['GET', /^\/contacts$/, () => [200, { items: this.contacts, nextCursor: null }]],
       [
@@ -492,7 +507,7 @@ export class DemoBackend {
           const bank = this.contacts.find((row) => row.id === match[1])?.bank as { method: string; currency: string } | undefined;
           const option = bank
             ? {
-                bankId: 'bnk_eu',
+                bankId: this.script.capabilityBank === undefined ? (bank.currency === 'EUR' ? 'bnk_eu' : 'bnk_us') : this.script.capabilityBank,
                 method: bank.method,
                 currency: bank.currency,
                 available: true,

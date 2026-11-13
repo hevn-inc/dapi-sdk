@@ -99,7 +99,7 @@ function Receive({ account, onBack }: { account: AccountRow; onBack: () => void 
   if (view.mode === 'product') {
     return (
       <Card title="Request bank details">
-        <Load load={() => desk.bankDetails(account)} lines={3} onCancel={home}>
+        <Load load={() => desk.banks(account)} lines={3} onCancel={home}>
           {(rails) => (
             <Select
               choices={rails
@@ -122,9 +122,8 @@ function Receive({ account, onBack }: { account: AccountRow; onBack: () => void 
     return (
       <Card title="Request bank details">
         <Submit
-          idempotencyKey={view.idempotencyKey}
           label={`Requesting ${view.product.toUpperCase()} details`}
-          run={(idempotencyKey) => desk.requestBankDetails(account, view.product, idempotencyKey)}
+          run={() => desk.requestBankDetails(account, view.product, view.idempotencyKey)}
           onDone={(rail) => {
             toast(
               rail.blockers.length ? 'warn' : 'ok',
@@ -147,7 +146,7 @@ function Receive({ account, onBack }: { account: AccountRow; onBack: () => void 
           load={async () =>
             Routes.choices(
               account,
-              await desk.bankDetails(account),
+              await desk.banks(account),
               (await desk.hevn.catalog.chains()).chains.filter((chain) => !chain.settlement),
             )
           }
@@ -182,9 +181,8 @@ function Receive({ account, onBack }: { account: AccountRow; onBack: () => void 
     return (
       <Card title="Incoming transfer">
         <Submit
-          idempotencyKey={view.idempotencyKey}
           label="Pricing the transfer"
-          run={(idempotencyKey) => desk.payin(view.draft, idempotencyKey)}
+          run={() => desk.payin(view.draft, view.idempotencyKey)}
           onDone={(ticket) => setView({ mode: 'ticket', ticket })}
           onCancel={home}
         />
@@ -195,9 +193,8 @@ function Receive({ account, onBack }: { account: AccountRow; onBack: () => void 
     return (
       <Card title="Sandbox · simulate arrival">
         <Submit
-          idempotencyKey={view.idempotencyKey}
           label="Playing the payer's transfer"
-          run={(idempotencyKey) => desk.completePayin(view.ticket.payin.id, idempotencyKey)}
+          run={() => desk.completePayin(view.ticket.payin.id, view.idempotencyKey)}
           onDone={(credit) => {
             toast('ok', `Sandbox credited ${Money.show(credit.credited ?? credit.amount)} ${credit.token}`);
             home();

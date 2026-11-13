@@ -64,7 +64,6 @@ export function AccountsScreen({ intent }: ScreenProps) {
       <Card title="Open a sub account">
         <Submit
           label={`Opening ${view.label} in ${view.asset}`}
-          idempotencyKey={`${view.label}:${view.asset}`}
           run={() => desk.hevn.own.accounts.open({ label: view.label, asset: view.asset })}
           onDone={(account) => {
             toast('ok', `Opened ${account.label ?? view.label} · ${account.asset}`);

@@ -72,6 +72,21 @@ export class Frames {
     save('16-deposit-unverified-sandbox', unverified);
     unverified.close();
 
+    const slow = await Stage.open({ start: { section: 'send' }, demo: { readsToSettle: 50 } });
+    await slow.toSigning([enter, down, down], '25');
+    await slow.press(enter);
+    await slow.wait(250);
+    save('11e-receipt-submitted-still-settling', slow);
+    slow.close();
+
+    const quitting = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.confirms.push('drop') });
+    await quitting.toSigning([enter, down, down], '25');
+    await quitting.press(enter);
+    await quitting.wait(250);
+    await quitting.press('q');
+    save('11f-quit-with-unresolved-payment', quitting);
+    quitting.close();
+
     const production = await Stage.open({ demo: { production: true } });
     save('12-home-production', production);
     await production.press('3');

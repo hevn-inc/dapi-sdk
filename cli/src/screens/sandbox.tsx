@@ -4,7 +4,7 @@ import { Text } from 'ink';
 import type { Rail } from '@hevn/dapi-sdk';
 
 import { Form, Load, Select, Submit } from '../controls.tsx';
-import { Amount, type AccountRow } from '../desk.ts';
+import { Amount, Desk, type AccountRow } from '../desk.ts';
 import { Money } from '../money.ts';
 import { useLock, useShell, type ScreenProps } from '../shell.ts';
 import { Card } from '../ui.tsx';
@@ -12,26 +12,16 @@ import { Describe } from './shared.tsx';
 
 type Tool = 'faucet' | 'wire' | 'verify';
 type View =
-  | { mode: 'menu' | 'faucet' | 'wire' }
-  | { mode: 'verify'; idempotencyKey: string }
+  | { mode: 'menu' | Tool }
   | { mode: 'faucetAmount'; account: AccountRow }
   | { mode: 'funding'; account: AccountRow; amount: string; idempotencyKey: string }
+  | { mode: 'wireBank'; account: AccountRow }
   | { mode: 'wireForm'; rail: Rail }
   | { mode: 'wiring'; rail: Rail; values: Record<string, string>; idempotencyKey: string };
 
-export class Sandbox {
-  static readonly FAUCET_TOKENS = new Set(['USDC', 'EURC', 'RD', 'USDC_ARB']);
-
-  static fundable(accounts: AccountRow[]): AccountRow[] {
-    return accounts.filter((row) => row.kind === 'sub' || (row.kind === 'main' && Sandbox.FAUCET_TOKENS.has(row.token)));
-  }
-}
-
 export function SandboxScreen({ intent }: ScreenProps) {
   const { desk, toast, go } = useShell();
-  const [view, setView] = useState<View>(
-    intent === 'verify' ? { mode: 'verify', idempotencyKey: randomUUID() } : { mode: intent === 'faucet' || intent === 'wire' ? intent : 'menu' },
-  );
+  const [view, setView] = useState<View>({ mode: intent === 'faucet' || intent === 'wire' || intent === 'verify' ? intent : 'menu' });
   const menu = () => setView({ mode: 'menu' });
   useLock('flow', view.mode !== 'menu');
 
@@ -42,7 +32,6 @@ export function SandboxScreen({ intent }: ScreenProps) {
         <Text dimColor>The sandbox lets you approve your own account. In production HEVN verifies it.</Text>
         <Submit
           label="Approving the account as the sandbox reviewer"
-          idempotencyKey={view.idempotencyKey}
           run={() => desk.verify()}
           onDone={() => {
             toast('ok', 'Account verified. Requested bank details are opening');
@@ -53,16 +42,13 @@ export function SandboxScreen({ intent }: ScreenProps) {
       </Card>
     );
   }
-  if (view.mode === 'faucet') {
+  if (view.mode === 'faucet' || view.mode === 'wire') {
+    const next = view.mode === 'faucet' ? 'faucetAmount' : 'wireBank';
     return (
-      <Card title="Faucet · credit test funds to">
+      <Card title={view.mode === 'faucet' ? 'Faucet · credit test funds to' : 'Simulated bank transfer · into an account of'}>
         <Load load={() => desk.holdings()} lines={4} onCancel={menu}>
           {({ accounts }) => (
-            <Select
-              choices={Describe.accounts(Sandbox.fundable(accounts))}
-              onSelect={(account) => setView({ mode: 'faucetAmount', account })}
-              onCancel={menu}
-            />
+            <Select choices={Describe.accounts(Desk.sources(accounts))} onSelect={(account) => setView({ mode: next, account })} onCancel={menu} />
           )}
         </Load>
       </Card>
@@ -84,8 +70,7 @@ export function SandboxScreen({ intent }: ScreenProps) {
       <Card title="Faucet">
         <Submit
           label={`Sending ${Money.show(view.amount)} ${view.account.token} of test funds`}
-          idempotencyKey={view.idempotencyKey}
-          run={(idempotencyKey) => desk.faucet(view.account, view.amount, idempotencyKey)}
+          run={() => desk.faucet(view.account, view.amount, view.idempotencyKey)}
           onDone={(credit) => {
             toast(credit.status === 'settled' ? 'ok' : 'warn', `Faucet ${credit.status}: ${Money.show(credit.credited ?? credit.amount)} ${credit.token}`);
             menu();
@@ -95,20 +80,20 @@ export function SandboxScreen({ intent }: ScreenProps) {
       </Card>
     );
   }
-  if (view.mode === 'wire') {
+  if (view.mode === 'wireBank') {
     return (
-      <Card title="Simulated bank transfer · into">
-        <Load load={async () => (await desk.hevn.own.banks.list()).rails.filter((rail) => rail.status === 'active' && rail.id)} lines={4} onCancel={menu}>
+      <Card title={`Simulated bank transfer · into ${Describe.account(view.account)}`}>
+        <Load
+          load={async () => (await desk.banks(view.account)).filter((rail) => rail.status === 'active' && rail.id)}
+          lines={4}
+          onCancel={() => setView({ mode: 'wire' })}
+        >
           {(rails) => (
             <Select
-              choices={rails.map((rail) => ({
-                value: rail,
-                label: `${rail.product.toUpperCase()} · ${rail.method} · ${rail.currency}`,
-                hint: rail.requisites?.bankName ?? '',
-              }))}
+              choices={rails.map((rail) => ({ value: rail, label: Desk.bankLabel(rail), hint: rail.requisites?.bankName ?? '' }))}
               onSelect={(rail) => setView({ mode: 'wireForm', rail })}
-              onCancel={menu}
-              empty="No active bank details yet. Request them in Deposit first"
+              onCancel={() => setView({ mode: 'wire' })}
+              empty="This account has no active bank details yet. Request them in Deposit first"
             />
           )}
         </Load>
@@ -125,7 +110,7 @@ export function SandboxScreen({ intent }: ScreenProps) {
             { name: 'paymentReference', label: 'Reference', initial: 'INV-1001' },
           ]}
           onSubmit={(values) => setView({ mode: 'wiring', rail: view.rail, values, idempotencyKey: randomUUID() })}
-          onCancel={() => setView({ mode: 'wire' })}
+          onCancel={menu}
         />
       </Card>
     );
@@ -136,8 +121,7 @@ export function SandboxScreen({ intent }: ScreenProps) {
       <Card title="Simulated bank transfer">
         <Submit
           label={`Playing a ${view.rail.method} transfer of ${Money.show(amount)} ${view.rail.currency}`}
-          idempotencyKey={view.idempotencyKey}
-          run={(idempotencyKey) => desk.wire(view.rail.id ?? '', { amount, remitter, paymentReference }, idempotencyKey)}
+          run={() => desk.wire(view.rail.id ?? '', { amount, remitter, paymentReference }, view.idempotencyKey)}
           onDone={(credit) => {
             toast(
               credit.status === 'settled' ? 'ok' : 'warn',
@@ -156,10 +140,10 @@ export function SandboxScreen({ intent }: ScreenProps) {
       <Select<Tool>
         choices={[
           { value: 'faucet', label: 'Faucet', hint: 'Credit test tokens to the main account or a sub account' },
-          { value: 'wire', label: 'Simulated bank transfer', hint: 'Play an incoming transfer into your bank details' },
+          { value: 'wire', label: 'Simulated bank transfer', hint: 'Play an incoming transfer into the bank details of an account' },
           { value: 'verify', label: 'Verify this account', hint: 'Approve your own account so bank details open. In production HEVN does this' },
         ]}
-        onSelect={(tool) => setView(tool === 'verify' ? { mode: 'verify', idempotencyKey: randomUUID() } : { mode: tool })}
+        onSelect={(tool) => setView({ mode: tool })}
       />
     </Card>
   );

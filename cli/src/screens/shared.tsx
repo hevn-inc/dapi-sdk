@@ -33,10 +33,6 @@ export class Describe {
 
   static readonly FIELD_NAMES: Record<string, string> = { iban: 'IBAN', bic: 'BIC / SWIFT' };
 
-  static bank(rail: Rail): string {
-    return `${rail.product.toUpperCase()} · ${rail.method} · ${rail.currency} · ${rail.id ?? 'not active'}`;
-  }
-
   static account(row: AccountRow): string {
     return row.kind === 'main' ? `Main account · ${row.token}` : `${row.label} · ${row.token}`;
   }
@@ -182,7 +178,7 @@ export function BankDetails({ account, version = 0, ...box }: { account: Account
   const { desk } = useShell();
   return (
     <Card title="Bank details" {...box}>
-      <Load load={() => desk.bankDetails(account)} lines={3} watch={`${account.ref}:${version}`}>
+      <Load load={() => desk.banks(account)} lines={3} watch={`${account.ref}:${version}`}>
         {(rails) => {
           const opened = rails.filter((rail) => rail.opened);
           if (!opened.length) return <Text dimColor>No bank details requested for this account yet</Text>;

@@ -7,7 +7,7 @@ import { Desk } from './desk.ts';
 import { Terminal } from './terminal.ts';
 
 export class Launch {
-  static readonly ENVIRONMENTS = ['sandbox', 'production'];
+  static readonly FLAGS = ['--no-motion', '--help', '-h'];
   static readonly OVERRIDES: Record<string, string> = { HEVN_API_URL: 'API', HEVN_PRIVY_APP_ID: 'signing app' };
 
   static readonly USAGE = [
@@ -23,22 +23,28 @@ export class Launch {
     '  NO_COLOR, HEVN_NO_MOTION, HEVN_ASCII   plain output switches',
   ].join('\n');
 
-  static settings(env: NodeJS.ProcessEnv): { environment: 'sandbox' | 'production'; email: string; overrides: string[] } {
+  static settings(env: NodeJS.ProcessEnv): { email: string; overrides: string[] } {
     const named = env.HEVN_ENV || 'sandbox';
     if (named !== 'sandbox' && named !== 'production') throw new Error(`HEVN_ENV must be sandbox or production, not "${named}"`);
     if (!env.HEVN_EMAIL) throw new Error('HEVN_EMAIL is not set. Run hevn --help for the variables it reads.');
     const overrides = Object.keys(Launch.OVERRIDES)
       .filter((name) => env[name])
       .map((name) => Launch.OVERRIDES[name]);
-    return { environment: named, email: env.HEVN_EMAIL, overrides };
+    return { email: env.HEVN_EMAIL, overrides };
   }
 
   static envFile(args: string[]): string | null {
-    const flag = args.indexOf('--env-file');
-    if (flag < 0) return null;
-    const path = args[flag + 1];
-    if (!path || !existsSync(path)) throw new Error(`The env file ${path ?? ''} does not exist`);
-    return path;
+    let file: string | null = null;
+    for (let index = 0; index < args.length; index += 1) {
+      const flag = args[index];
+      if (flag === '--env-file') {
+        file = args[(index += 1)] ?? '';
+        if (!file || !existsSync(file)) throw new Error(`The env file ${file} does not exist`);
+      } else if (!Launch.FLAGS.includes(flag)) {
+        throw new Error(`Unknown option ${flag}. Run hevn --help for the options it takes.`);
+      }
+    }
+    return file;
   }
 
   static key(): DeveloperKey {
@@ -60,8 +66,9 @@ export class Launch {
       const { email, overrides } = Launch.settings(process.env);
       if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('hevn is an interactive app and needs a terminal.');
       const desk = new Desk({ key: Launch.key(), email, overrides });
-      const app = render(<App desk={desk} capabilities={Terminal.detect(process.env, args)} />, { alternateScreen: true });
+      const app = render(<App desk={desk} capabilities={Terminal.detect(process.env, args)} />, { alternateScreen: true, exitOnCtrlC: false });
       await app.waitUntilExit();
+      for (const line of desk.farewell()) console.error(line);
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
       process.exitCode = 1;

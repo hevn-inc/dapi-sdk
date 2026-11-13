@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, type Dispatch, type SetStateAction } from 'react';
 import { useInput, type Key } from 'ink';
 
-import type { Desk, Transfer } from './desk.ts';
+import type { Desk } from './desk.ts';
 import type { Tone } from './ui.tsx';
 
 export type LockKind = 'flow' | 'text' | 'modal';
@@ -9,11 +9,6 @@ export type Hint = [string, string];
 
 export interface ScreenProps {
   intent?: string;
-}
-
-export interface Order {
-  transfer: Transfer;
-  idempotencyKey: string;
 }
 
 export interface Binding {
@@ -28,9 +23,7 @@ export interface Shell {
   desk: Desk;
   now: () => number;
   armMs: number;
-  sections: number;
-  parked: Order | null;
-  park: (order: Order | null) => void;
+  pollMs: number;
   toast: (tone: Tone, text: string) => void;
   go: (section: string, intent?: string) => void;
   hints: Dispatch<SetStateAction<Hint[]>>;

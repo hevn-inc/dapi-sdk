@@ -148,8 +148,10 @@ export function Form({ fields, onSubmit, onCancel }: { fields: FieldSpec[]; onSu
   const field = fields[index];
   const value = values[field.name].trim();
   const problem = value ? (field.check?.(value, values) ?? null) : field.optional ? null : 'Required';
-  const visible =
-    notice === 'rejected' ? 'That key was not entered. Use digits and a dot for decimals, like 1250.50. Check the amount.' : value || notice ? problem : null;
+  const visible = [
+    notice === 'rejected' ? 'That was not entered. Use digits and a dot for decimals, no commas, like 1250.50. Check the amount.' : null,
+    value || notice === 'pressed' ? problem : null,
+  ];
   const width = Math.max(...fields.map((spec) => spec.label.length)) + 2;
   const previous = () => {
     setNotice(null);
@@ -200,7 +202,15 @@ export function Form({ fields, onSubmit, onCancel }: { fields: FieldSpec[]; onSu
               <Text dimColor={position > index}>{spec.money ? Money.group(values[spec.name]) : values[spec.name]}</Text>
             )}
           </Box>
-          {position === index && visible ? <Text color={look.tone('warn')}>{`${' '.repeat(width + 3)}${visible}`}</Text> : null}
+          {position === index
+            ? visible.map((line) =>
+                line ? (
+                  <Text key={line} color={look.tone('warn')}>
+                    {`${' '.repeat(width + 3)}${line}`}
+                  </Text>
+                ) : null,
+              )
+            : null}
         </Box>
       ))}
     </Box>
@@ -275,7 +285,7 @@ export function Then<T>({ value, run }: { value: T; run: (value: T) => void }) {
 
 export type ActionState<T> = { phase: 'idle' | 'running' } | { phase: 'done'; value: T } | { phase: 'failed'; error: unknown };
 
-export function useAction<T>(run: (idempotencyKey: string) => Promise<T>, idempotencyKey: string): ActionState<T> & { start: () => void } {
+export function useAction<T>(run: () => Promise<T>): ActionState<T> & { start: () => void } {
   const [state, setState] = useState<ActionState<T>>({ phase: 'idle' });
   const latest = useRef(run);
   latest.current = run;
@@ -285,7 +295,7 @@ export function useAction<T>(run: (idempotencyKey: string) => Promise<T>, idempo
     inFlight.current = true;
     setState({ phase: 'running' });
     latest
-      .current(idempotencyKey)
+      .current()
       .then(
         (value) => setState({ phase: 'done', value }),
         (error: unknown) => setState({ phase: 'failed', error }),
@@ -293,25 +303,13 @@ export function useAction<T>(run: (idempotencyKey: string) => Promise<T>, idempo
       .finally(() => {
         inFlight.current = false;
       });
-  }, [idempotencyKey]);
+  }, []);
   return { ...state, start };
 }
 
-export function Submit<T>({
-  label,
-  idempotencyKey,
-  run,
-  onDone,
-  onCancel,
-}: {
-  label: string;
-  idempotencyKey: string;
-  run: (idempotencyKey: string) => Promise<T>;
-  onDone: (value: T) => void;
-  onCancel: () => void;
-}) {
+export function Submit<T>({ label, run, onDone, onCancel }: { label: string; run: () => Promise<T>; onDone: (value: T) => void; onCancel: () => void }) {
   const look = useLook();
-  const action = useAction(run, idempotencyKey);
+  const action = useAction(run);
   const { start } = action;
   const finish = useRef(onDone);
   finish.current = onDone;

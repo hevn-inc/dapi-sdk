@@ -3,16 +3,21 @@ import { useEffect, useRef, useState } from 'react';
 import { Box, Text, useAnimation } from 'ink';
 import { Decimal, type Contact, type ContactCapabilityOption, type Rail } from '@hevn/dapi-sdk';
 
-import { Form, Load, Select, TextInput, Then, useAction, type ActionState, type Choice } from '../controls.tsx';
-import { Amount, Desk, Failure, SendFailure, type AccountRow, type Sent, type Transfer, type TransferRequest } from '../desk.ts';
+import { Form, Load, Select, TextInput, Then, useAction, type Choice } from '../controls.tsx';
+import { Amount, Desk, Failure, type AccountRow, type BankRoute, type Order, type Sent, type Transfer, type TransferRequest } from '../desk.ts';
 import { Money } from '../money.ts';
-import { useKeymap, useLock, useShell, type Order, type ScreenProps } from '../shell.ts';
+import { useKeymap, useLock, useShell, type ScreenProps } from '../shell.ts';
 import { Card, Field, Meter, Modal, Pill, Steps, Timeline, useLook, useViewport, type Stage } from '../ui.tsx';
 import { Describe, StatusPill } from './shared.tsx';
 
 type Target = { kind: 'account'; account: AccountRow } | { kind: 'contact'; contact: Contact };
 type PayoutRequest = Extract<TransferRequest, { kind: 'payout' }>;
 type Outcome = 'sending' | 'done' | 'unsigned' | 'unknown';
+
+interface Routed {
+  option: ContactCapabilityOption;
+  bank?: BankRoute;
+}
 
 type Step =
   | { at: 'source' }
@@ -24,9 +29,11 @@ type Step =
 
 export class Orders {
   static readonly STEPS = ['Source', 'Recipient', 'Amount', 'Review', 'Sign', 'Receipt'];
+  static readonly PENDING = new Set(['submitted', 'awaitingSignature']);
   static readonly AUTHORIZATIONS: Record<string, string> = {
     debit: 'An exact debit, checked against what you approved',
     intent: 'An order bound to your main account, amount as quoted',
+    earlier: 'Signed in an earlier attempt of this same payment',
     none: 'Sent without a signature',
   };
 
@@ -59,10 +66,18 @@ export class Orders {
     return null;
   }
 
-  static decided(options: ContactCapabilityOption[], request: PayoutRequest): ContactCapabilityOption | null {
+  static routes(request: PayoutRequest, options: ContactCapabilityOption[], banks: Rail[]): Routed[] {
     const usable = options.filter((option) => !Orders.problem(option, request));
-    const routable = usable.every((option) => option.bankId) && new Set(usable.map((option) => option.bankId)).size === usable.length;
-    return usable.length === 1 || (usable.length > 1 && !routable) ? usable[0] : null;
+    if (!request.contact.bank) return usable.slice(0, 1).map((option) => ({ option }));
+    if (request.source.kind !== 'main') {
+      return usable.slice(0, 1).flatMap((option) => banks.map((rail) => ({ option, bank: { bankId: rail.id ?? '', label: Desk.bankLabel(rail) } })));
+    }
+    return usable.flatMap((option) => {
+      const rail = banks.find((mine) => mine.id === option.bankId);
+      return option.bankId
+        ? [{ option, bank: { bankId: option.bankId, label: rail ? Desk.bankLabel(rail) : `${option.method} · ${option.currency} · ${option.bankId}` } }]
+        : [];
+    });
   }
 
   static rows(transfer: Transfer): [string, string][] {
@@ -89,7 +104,7 @@ export class Orders {
     }
     const { contact, estimate } = transfer;
     rows.push(['To', contact.name], ...Describe.destination(contact).slice(1), ['Amount', `${Money.show(amount)} ${source.token}`]);
-    if (transfer.bank) rows.push(['Paid through', Describe.bank(transfer.bank)]);
+    if (transfer.bank) rows.push(['Paid through', transfer.bank.label]);
     if (estimate)
       rows.push(['Fee', `at most ${Money.show(Desk.fees(estimate))}`], ['Recipient gets', `at least ${Money.show(estimate.toAmount)} ${estimate.toCurrency}`]);
     else rows.push(['Fee', 'none'], ['Recipient gets', `${Money.show(amount)} ${source.token}`]);
@@ -107,13 +122,18 @@ export class Orders {
 
   static guarantee(transfer: Transfer): string {
     const sum = `${Money.show(transfer.amount)} ${transfer.source.token}`;
-    return Desk.exactDebit(transfer)
-      ? `The signature is refused unless it debits exactly ${sum} from this account to the destination above.`
-      : `This may be signed as an order bound to your main account. The amount is then ${sum} as quoted by HEVN; it is not re-derived from what is signed.`;
+    if (!Desk.exactDebit(transfer))
+      return `This may be signed as an order bound to your main account. The amount is then ${sum} as quoted by HEVN; it is not re-derived from what is signed.`;
+    return `The signature is refused unless it debits exactly ${sum} from this account${Desk.paysTo(transfer) ? ' to the destination above' : ''}.`;
   }
 
   static confirmation(transfer: Transfer, production: boolean): 'enter' | 'y' | 'amount' {
     return !production ? 'enter' : Desk.exactDebit(transfer) ? 'y' : 'amount';
+  }
+
+  static height(texts: string[], rows: [string, string][], width: number): number {
+    const wrapped = (text: string, room: number) => Math.max(1, Math.ceil(text.length / Math.max(1, room)));
+    return texts.reduce((lines, text) => lines + wrapped(text, width), 0) + rows.reduce((lines, [, value]) => lines + wrapped(value, width - 16), 0) + 6;
   }
 
   static stages(outcome: Outcome, sent: Sent | null, elapsed: string): Stage[] {
@@ -139,13 +159,14 @@ export class Orders {
       ];
     }
     const failed = sent.status === 'failed' || sent.status === 'refunded';
+    const settling = Orders.PENDING.has(sent.status);
     return [
       { label: 'Verify and sign', state: 'done', note: sent.authorization === 'none' ? 'no signature was asked for' : 'signed what you approved' },
-      { label: 'Submit', state: failed ? 'failed' : 'done' },
+      { label: 'Submit', state: failed ? 'failed' : 'done', note: failed ? undefined : 'accepted' },
       {
         label: 'Settle',
-        state: sent.status === 'settled' ? 'done' : failed ? 'failed' : 'active',
-        note: sent.status === 'settled' ? 'done' : failed ? sent.status : 'waiting for the network',
+        state: settling ? 'active' : failed ? 'failed' : 'done',
+        note: settling ? 'still settling, checked every few seconds' : failed ? sent.status : 'done',
       },
     ];
   }
@@ -164,11 +185,11 @@ export function SendScreen({ intent }: ScreenProps) {
 }
 
 function Wizard({ accounts, contacts, preset, onDone }: { accounts: AccountRow[]; contacts: Contact[]; preset?: string; onDone: () => void }) {
-  const { desk, parked } = useShell();
+  const { desk } = useShell();
   const sources = Desk.sources(accounts);
   const [step, setStep] = useState<Step>(() => {
     const source = sources.find((row) => row.ref === preset);
-    return parked ? { at: 'checkout', order: parked, resumed: true } : source ? { at: 'target', source } : { at: 'source' };
+    return desk.pending ? { at: 'checkout', order: desk.pending, resumed: true } : source ? { at: 'target', source } : { at: 'source' };
   });
   const [stage, setStage] = useState(step.at === 'checkout' ? 5 : 3);
   const position = step.at === 'source' ? 0 : step.at === 'target' ? 1 : step.at === 'amount' ? 2 : stage;
@@ -232,7 +253,7 @@ function Wizard({ accounts, contacts, preset, onDone }: { accounts: AccountRow[]
           key="method"
           load={async () => ({
             options: (await desk.hevn.own.contacts.capabilities(step.request.contact.id, { amount: step.request.amount })).options ?? [],
-            banks: await desk.payoutBanks(step.request.source),
+            banks: step.request.contact.bank ? (await desk.banks(step.request.source)).filter((rail) => rail.status === 'active' && rail.id) : [],
           })}
           placeholder={<Text dimColor>Reading how this recipient can be paid</Text>}
           onCancel={() => setStep({ at: 'target', source: step.request.source })}
@@ -241,8 +262,8 @@ function Wizard({ accounts, contacts, preset, onDone }: { accounts: AccountRow[]
             <Routing
               request={step.request}
               options={options}
-              banks={banks}
-              onReady={(request) => setStep({ at: 'pricing', request })}
+              routes={Orders.routes(step.request, options, banks)}
+              onReady={(routed) => setStep({ at: 'pricing', request: { ...step.request, ...routed } })}
               onBack={() => setStep({ at: 'target', source: step.request.source })}
             />
           )}
@@ -274,22 +295,20 @@ function Wizard({ accounts, contacts, preset, onDone }: { accounts: AccountRow[]
 function Routing({
   request,
   options,
-  banks,
+  routes,
   onReady,
   onBack,
 }: {
   request: PayoutRequest;
   options: ContactCapabilityOption[];
-  banks: Rail[];
-  onReady: (request: PayoutRequest) => void;
+  routes: Routed[];
+  onReady: (routed: Routed) => void;
   onBack: () => void;
 }) {
   const { go } = useShell();
   const { source, contact } = request;
-  const own = source.kind !== 'main' && Boolean(contact.bank);
-  const [option, setOption] = useState(() => Orders.decided(options, request));
-  const [bank, setBank] = useState<Rail | null>(() => (own && banks.length === 1 ? banks[0] : null));
-  const stranded = own && banks.length === 0;
+  const payable = options.some((option) => !Orders.problem(option, request));
+  const stranded = payable && routes.length === 0;
   useKeymap(
     [
       { key: 'd', label: 'request bank details for this account', run: () => go('deposit', source.ref) },
@@ -298,44 +317,41 @@ function Routing({
     stranded,
   );
 
+  if (routes.length === 1) return <Then value={routes[0]} run={onReady} />;
   if (stranded) {
     return (
-      <Card title="This sub account has no bank account yet" tone="warn">
-        <Text>{`A bank payout from ${source.label} must go through a bank account opened on that same sub account, and it has none that is active.`}</Text>
-        <Text dimColor>Press d to request bank details for it in Deposit, or pay from the main account instead.</Text>
+      <Card title={`${source.kind === 'main' ? 'The main account' : 'This sub account'} has no bank account for this payment`} tone="warn">
+        <Text>{`A payout to a bank recipient goes through an active bank account opened on the account that pays, and ${source.label} has none that can pay ${contact.name}.`}</Text>
+        <Text dimColor>Press d to request bank details for it in Deposit, or go back and pay from another account.</Text>
       </Card>
     );
   }
-  if (!option) {
+  if (!payable) {
     return (
-      <Card title={`How ${contact.name} gets paid`}>
+      <Card title={`${contact.name} cannot be paid like this`}>
         <Select
-          choices={options.map((choice) => ({
-            value: choice,
-            label: `${choice.method} · ${choice.currency}`,
-            hint: Orders.method(choice),
-            blocked: Orders.problem(choice, request) ?? undefined,
+          choices={options.map((option) => ({
+            value: option,
+            label: `${option.method} · ${option.currency}`,
+            hint: Orders.method(option),
+            blocked: Orders.problem(option, request) ?? 'Not available',
           }))}
-          onSelect={setOption}
+          onSelect={() => undefined}
           onCancel={onBack}
           empty="This recipient cannot be paid right now"
         />
       </Card>
     );
   }
-  if (own && !bank) {
-    return (
-      <Card title={`Pay through which bank account of ${source.label}`}>
-        <Select
-          choices={banks.map((rail) => ({ value: rail, label: Describe.bank(rail), hint: rail.requisites?.bankName ?? '' }))}
-          onSelect={setBank}
-          onCancel={onBack}
-        />
-      </Card>
-    );
-  }
-  const routed = own ? bank : banks.find((rail) => rail.id === option.bankId);
-  return <Then value={option} run={(decided) => onReady({ ...request, option: decided, bank: routed ?? undefined })} />;
+  return (
+    <Card title={`Pay ${contact.name} through`}>
+      <Select
+        choices={routes.map((routed) => ({ value: routed, label: routed.bank?.label ?? routed.option.method, hint: Orders.method(routed.option) }))}
+        onSelect={onReady}
+        onCancel={onBack}
+      />
+    </Card>
+  );
 }
 
 function Checkout({
@@ -351,21 +367,25 @@ function Checkout({
   onBack: () => void;
   onDone: () => void;
 }) {
-  const { desk, toast, park, go, armMs } = useShell();
+  const { desk, toast, go, armMs } = useShell();
   const look = useLook();
   const viewport = useViewport();
   const { transfer, idempotencyKey } = order;
-  const action = useAction((key) => desk.send(transfer, key), idempotencyKey);
+  const action = useAction(() => desk.send(order));
   const [view, setView] = useState<'review' | 'sign' | 'sent'>(resumed ? 'sent' : 'review');
   const [typed, setTyped] = useState('');
   const openedAt = useRef(0);
   const rows = Orders.rows(transfer);
   const confirmation = Orders.confirmation(transfer, desk.production);
-  const posted = action.phase === 'failed' && action.error instanceof SendFailure && action.error.signaturePosted;
-  const outcome: Outcome =
-    action.phase === 'done' ? 'done' : action.phase === 'running' ? 'sending' : posted || (resumed && action.phase === 'idle') ? 'unknown' : 'unsigned';
+  const result = action.phase === 'done' ? action.value : null;
+  const posted = desk.signed.has(idempotencyKey);
+  const outcome: Outcome = action.phase === 'running' ? 'sending' : result ? result.outcome : posted || resumed ? 'unknown' : 'unsigned';
+  const error = result && result.outcome !== 'done' ? result.error : action.phase === 'failed' ? action.error : null;
   const tone = desk.production ? 'bad' : 'warn';
-  const fits = rows.length + 9 <= viewport.rows - (viewport.compact ? 12 : 11);
+  const question = `${desk.production ? `${look.glyph.warn} PRODUCTION, real money · sign with your developer key` : 'Sign with your developer key?'} · ${Orders.title(transfer)}`;
+  const guarantee = Orders.guarantee(transfer);
+  const needed = Orders.height([question, guarantee], rows, Math.min(92, viewport.columns - 6) - 6);
+  const fits = needed <= viewport.rows - (viewport.compact ? 12 : 11);
 
   const show = (next: 'review' | 'sign' | 'sent') => {
     openedAt.current = Date.now();
@@ -380,10 +400,9 @@ function Checkout({
   };
   useLock('modal', view === 'sign' || action.phase === 'running');
   useEffect(() => {
-    if (view !== 'sent') return;
-    if (outcome === 'unknown') park(order);
-    if (outcome === 'done') park(null);
-    if (action.phase === 'failed') toast(posted ? 'warn' : 'bad', posted ? 'Outcome unknown. Retry with the same key or check Activity' : 'Nothing was sent');
+    if (view !== 'sent' || action.phase === 'idle') return;
+    if (outcome === 'unsigned') toast('bad', 'Nothing was signed');
+    if (outcome === 'unknown') toast('warn', 'Outcome unknown. Retry with the same key or check Activity');
   }, [view, outcome, action.phase]);
 
   useKeymap(
@@ -418,27 +437,26 @@ function Checkout({
     view === 'sent' && outcome !== 'sending',
   );
 
-  if (view === 'sent') return <Receipt order={order} action={action} outcome={outcome} />;
+  if (view === 'sent') return <Receipt order={order} outcome={outcome} sent={result?.outcome === 'done' ? result.sent : null} error={error} />;
   if (view === 'sign' && !fits) {
     return (
       <Card title="The terminal is too short to sign" tone={tone}>
-        <Text>{`The signing prompt needs ${rows.length + 9 + (viewport.compact ? 12 : 11)} rows to show every detail and this terminal has ${viewport.rows}. Make the window taller, or press Esc.`}</Text>
+        <Text>{`The signing prompt needs ${needed + (viewport.compact ? 12 : 11)} rows to show every detail and this terminal has ${viewport.rows}. Make the window taller, or press Esc.`}</Text>
       </Card>
     );
   }
   if (view === 'sign') {
-    const question = desk.production ? `${look.glyph.warn} PRODUCTION, real money · sign with your developer key` : 'Sign with your developer key?';
     return (
-      <Modal title={`${question} · ${Orders.title(transfer)}`} tone={tone} width={92} dense>
+      <Modal title={question} tone={tone} width={92} dense>
         <Box flexDirection="column" marginTop={1}>
-          {rows.map(([label, value]) => (
-            <Field key={label} label={label} width={16}>
+          {rows.map(([label, value], index) => (
+            <Field key={`${index}:${label}`} label={label} width={16}>
               {value}
             </Field>
           ))}
         </Box>
         <Box marginTop={1}>
-          <Text color={look.loud(tone)}>{Orders.guarantee(transfer)}</Text>
+          <Text color={look.loud(tone)}>{guarantee}</Text>
         </Box>
         <Box marginTop={1} gap={1}>
           <Text bold>
@@ -452,7 +470,6 @@ function Checkout({
             <TextInput
               value={typed}
               money
-              active={fits}
               onChange={setTyped}
               onSubmit={(text) => (Amount.problem(text) === null && Decimal.equal(text, transfer.amount) ? sign() : setTyped(''))}
             />
@@ -464,8 +481,8 @@ function Checkout({
   }
   return (
     <Card title={`Review · ${Orders.title(transfer)}`} tone="accent">
-      {rows.map(([label, value]) => (
-        <Field key={label} label={label} width={16}>
+      {rows.map(([label, value], index) => (
+        <Field key={`${index}:${label}`} label={label} width={16}>
           {value}
         </Field>
       ))}
@@ -476,73 +493,79 @@ function Checkout({
   );
 }
 
-function Receipt({ order, action, outcome }: { order: Order; action: ActionState<Sent>; outcome: Outcome }) {
-  const { desk, toast } = useShell();
+function Receipt({ order, outcome, sent, error }: { order: Order; outcome: Outcome; sent: Sent | null; error: unknown }) {
+  const { desk, toast, pollMs } = useShell();
   const look = useLook();
   const { transfer, idempotencyKey } = order;
   const [tracked, setTracked] = useState<Sent | null>(null);
   const { frame, time } = useAnimation({ interval: 150, isActive: look.motion && outcome === 'sending' });
-  const sent = outcome === 'done' && action.phase === 'done' ? (tracked ?? action.value) : null;
+  const current = outcome === 'done' ? (tracked?.id === sent?.id && tracked ? tracked : sent) : null;
+  const settling = current ? Orders.PENDING.has(current.status) : false;
   const summary = `${Money.show(transfer.amount)} ${transfer.source.token} ${look.glyph.right} ${transfer.kind === 'payout' ? transfer.contact.name : Describe.account(transfer.destination)}`;
 
   useEffect(() => {
-    if (action.phase === 'done')
-      toast(
-        Describe.tone(action.value.status),
-        `${action.value.status === 'settled' ? 'Sent' : Describe.tone(action.value.status) === 'bad' ? 'Failed' : 'Submitted'} ${summary}`,
-      );
-  }, [action.phase]);
+    if (sent)
+      toast(Describe.tone(sent.status), `${sent.status === 'settled' ? 'Sent' : Describe.tone(sent.status) === 'bad' ? 'Failed' : 'Submitted'} ${summary}`);
+  }, [sent]);
   useEffect(() => {
-    if (sent?.status !== 'submitted') return;
+    if (!current || !settling || !current.id) return;
     const timer = setTimeout(() => {
-      desk.track(sent).then(
+      desk.track(current).then(
         (next) => setTracked({ ...next }),
-        () => setTracked({ ...sent }),
+        () => setTracked({ ...current }),
       );
-    }, 4_000);
+    }, pollMs);
     return () => clearTimeout(timer);
-  }, [sent, desk]);
+  }, [current, settling, desk, pollMs]);
 
   return (
     <Card
       title={`Receipt · ${Orders.title(transfer)}`}
-      tone={outcome === 'unsigned' ? 'bad' : outcome === 'unknown' ? 'warn' : sent?.status === 'settled' ? 'ok' : 'accent'}
+      tone={outcome === 'unsigned' ? 'bad' : outcome === 'unknown' || settling ? 'warn' : current?.status === 'settled' ? 'ok' : 'accent'}
     >
       <Box justifyContent="space-between">
         <Text bold>{summary}</Text>
-        {sent ? <StatusPill status={sent.status} /> : outcome === 'unknown' ? <Pill tone="warn">Outcome unknown</Pill> : null}
+        {current ? (
+          settling ? (
+            <Pill tone="warn">Submitted, still settling</Pill>
+          ) : (
+            <StatusPill status={current.status} />
+          )
+        ) : outcome === 'unknown' ? (
+          <Pill tone="warn">Outcome unknown</Pill>
+        ) : null}
       </Box>
       <Box marginY={1} flexDirection="column">
-        <Timeline stages={Orders.stages(outcome, sent, look.motion ? ` · ${Math.floor(time / 1000)}s` : '')} />
+        <Timeline stages={Orders.stages(outcome, current, look.motion ? ` · ${Math.floor(time / 1000)}s` : '')} />
         {outcome === 'sending' ? (
           <Box marginTop={1}>
             <Meter filled={look.motion ? (frame % 24) + 1 : 8} width={24} tone="accent" />
           </Box>
         ) : null}
       </Box>
-      {action.phase === 'failed' && outcome === 'unsigned' ? <Text color={look.tone('bad')}>{Failure.line(action.error)}</Text> : null}
-      {action.phase === 'failed' && outcome === 'unknown' ? (
-        <Text dimColor>{`Last answer: ${Failure.line(action.error).replace(/^\/\S+ still /, '')}`}</Text>
-      ) : null}
+      {outcome === 'unsigned' && error ? <Text color={look.tone('bad')}>{Failure.line(error)}</Text> : null}
       {outcome === 'unknown' ? (
-        <Text>
-          A signature left this machine and no final answer came back. The payment may or may not have gone through. Retrying with the same key cannot pay
-          twice.
-        </Text>
-      ) : null}
-      {sent ? (
         <>
-          <Field label="Payment id">{sent.id}</Field>
-          <Field label="Signed as">{Orders.AUTHORIZATIONS[sent.authorization] ?? sent.authorization}</Field>
-          {sent.mismatch ? (
+          {error ? <Text dimColor>{`Last answer: ${Failure.line(error).replace(/^\/\S+ still /, '')}`}</Text> : null}
+          <Text>
+            A signature left this machine and no final answer came back. The payment may or may not have gone through. Retrying with the same key cannot pay
+            twice.
+          </Text>
+        </>
+      ) : null}
+      {current ? (
+        <>
+          {current.id ? <Field label="Payment id">{current.id}</Field> : null}
+          <Field label="Signed as">{Orders.AUTHORIZATIONS[current.authorization] ?? current.authorization}</Field>
+          {current.mismatch ? (
             <Field label="Check this" tone="warn">
-              {`Booked terms differ: ${sent.mismatch}`}
+              {`Booked terms differ: ${current.mismatch}`}
             </Field>
           ) : null}
-          {sent.transactionHash ? <Field label="Transaction">{sent.transactionHash}</Field> : null}
-          {sent.failure ? (
+          {current.transactionHash ? <Field label="Transaction">{current.transactionHash}</Field> : null}
+          {current.failure ? (
             <Field label="Reason" tone="bad">
-              {sent.failure}
+              {current.failure}
             </Field>
           ) : null}
         </>

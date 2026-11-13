@@ -19,28 +19,23 @@ export interface StageOptions {
 
 export class Stage {
   static readonly NOW = NOW;
-  static readonly KEYS = { enter: '\r', escape: '\u001B', up: '\u001B[A', down: '\u001B[B', tab: '\t', backspace: '\u007F', ctrlK: '\u000B' };
+  static readonly KEYS = { enter: '\r', escape: '\u001B', up: '\u001B[A', down: '\u001B[B', tab: '\t', backspace: '\u007F', ctrlK: '\u000B', ctrlC: '\u0003' };
 
   readonly backend: DemoBackend;
   readonly desk: Desk;
   readonly view: ReturnType<typeof render>;
+  readonly size: { columns: number; rows: number };
 
   constructor(options: StageOptions = {}) {
     const { desk, backend } = DemoBackend.desk({ now: () => Stage.NOW, confirmDeadlineMs: -1, ...options.demo });
     this.desk = desk;
     this.backend = backend;
+    this.size = { columns: options.columns ?? 120, rows: options.rows ?? 36 };
     options.prepare?.(backend);
-    this.view = render(
-      <App
-        desk={desk}
-        capabilities={{ color: true, unicode: true, motion: false, ...options.capabilities }}
-        now={() => Stage.NOW}
-        armMs={options.armMs ?? 0}
-        start={options.start}
-      />,
-    );
-    Object.defineProperty(this.view.stdout, 'columns', { value: options.columns ?? 120 });
-    Object.defineProperty(this.view.stdout, 'rows', { value: options.rows ?? 36 });
+    const capabilities = { color: true, unicode: true, motion: false, ...options.capabilities };
+    this.view = render(<App desk={desk} capabilities={capabilities} now={() => Stage.NOW} armMs={options.armMs ?? 0} pollMs={150} start={options.start} />);
+    Object.defineProperty(this.view.stdout, 'columns', { get: () => this.size.columns });
+    Object.defineProperty(this.view.stdout, 'rows', { get: () => this.size.rows });
     this.view.stdout.emit('resize');
   }
 
@@ -48,6 +43,15 @@ export class Stage {
     const stage = new Stage(options);
     await stage.wait(120);
     return stage;
+  }
+
+  resize(columns: number, rows: number): void {
+    Object.assign(this.size, { columns, rows });
+    this.view.stdout.emit('resize');
+  }
+
+  confirms(): number {
+    return this.backend.calls.filter((call) => call.path.endsWith('/confirm')).length;
   }
 
   wait(ms = 60): Promise<void> {

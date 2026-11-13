@@ -6,7 +6,6 @@ import {
   HevnApiError,
   IntentRefused,
   TOKENS,
-  pollUntil,
   type AccountId,
   type AccountKey,
   type AuthorizationKind,
@@ -14,7 +13,6 @@ import {
   type CoSignExpectation,
   type Contact,
   type ContactCapabilityOption,
-  type Fetch,
   type Hex,
   type HevnOptions,
   type MoneyAmount,
@@ -25,7 +23,6 @@ import {
   type Rail,
   type SandboxCredit,
   type SwapQuote,
-  type Transaction,
 } from '@hevn/dapi-sdk';
 
 import { Money } from './money.ts';
@@ -54,19 +51,10 @@ export interface Holdings {
   truncated: boolean;
 }
 
-export type Transfer =
-  | { kind: 'move'; source: AccountRow; destination: AccountRow; amount: MoneyAmount; quote: SwapQuote }
-  | {
-      kind: 'payout';
-      source: AccountRow;
-      contact: Contact;
-      amount: MoneyAmount;
-      option?: ContactCapabilityOption;
-      bank?: Rail;
-      estimate?: PayoutPreview;
-      paymentReference?: string;
-      purpose?: string;
-    };
+export interface BankRoute {
+  bankId: string;
+  label: string;
+}
 
 export type TransferRequest =
   | { kind: 'move'; source: AccountRow; destination: AccountRow; amount: MoneyAmount }
@@ -76,20 +64,31 @@ export type TransferRequest =
       contact: Contact;
       amount: MoneyAmount;
       option?: ContactCapabilityOption;
-      bank?: Rail;
+      bank?: BankRoute;
       paymentReference?: string;
       purpose?: string;
     };
+
+export type Transfer =
+  | (Extract<TransferRequest, { kind: 'move' }> & { quote: SwapQuote })
+  | (Extract<TransferRequest, { kind: 'payout' }> & { estimate?: PayoutPreview });
+
+export interface Order {
+  transfer: Transfer;
+  idempotencyKey: string;
+}
 
 export interface Sent {
   kind: Transfer['kind'];
   id: string;
   status: string;
-  authorization: AuthorizationKind | 'none';
+  authorization: AuthorizationKind | 'earlier' | 'none';
   transactionHash?: string | null;
   failure?: string | null;
   mismatch?: string;
 }
+
+export type SendResult = { outcome: 'done'; sent: Sent } | { outcome: 'unsigned' | 'unknown'; error: unknown };
 
 export interface PayinDraft {
   destination: AccountRow;
@@ -121,47 +120,27 @@ export class Amount {
   }
 }
 
-export class SendFailure extends Error {
-  override name = 'SendFailure';
-  readonly reason: unknown;
-  readonly signaturePosted: boolean;
-
-  constructor(reason: unknown, signaturePosted: boolean) {
-    super(Failure.line(reason));
-    this.reason = reason;
-    this.signaturePosted = signaturePosted;
-  }
-}
-
 export class Failure {
-  static readonly HUMAN: Record<string, string> = {
-    payout_bank_required: 'A bank payout from this account must go through a bank account opened on it',
-    payout_bank_mismatch: 'That bank account belongs to another of your accounts and cannot pay from this one',
+  static readonly HUMAN: Record<string, (details: Record<string, unknown>) => string> = {
+    payout_bank_required: () => 'A payout to a bank recipient must name the bank account it goes through',
+    payout_bank_mismatch: () => 'That bank account was opened on another of your accounts and cannot pay from this one',
+    sandbox_faucet_balance_too_high: (details) =>
+      `The faucet tops up only while your accounts hold less than ${details.threshold ?? 1} ${details.token ?? 'of the token'} together`,
+    idempotency_key_reused: () => 'This request key already names another request',
+    account_not_found: () => 'That account does not exist or is not yours',
   };
 
   static line(error: unknown): string {
-    if (error instanceof SendFailure) return error.message;
     if (error instanceof IntentRefused) {
       const reason = error.code === 'wrong_environment' ? 'The approval belongs to another environment. Nothing was signed.' : error.message;
       return `Refused to sign (${error.code}): ${reason}`;
     }
     if (error instanceof HevnApiError) {
-      const text = Failure.HUMAN[error.code] ?? error.message.replace(/^\d+ [a-z0-9_]+:?\s*/i, '');
-      return `${text || 'The request was refused'} (${error.code}, HTTP ${error.status})`;
+      const text = Failure.HUMAN[error.code]?.(error.details) ?? error.message.replace(/^\d+ [a-z0-9_]+:?\s*/i, '');
+      const again = error.details.retryable === true ? ' The same request can be retried.' : '';
+      return `${text || 'The request was refused'}${again} (${error.code}, HTTP ${error.status})`;
     }
     return error instanceof Error ? error.message : String(error);
-  }
-}
-
-export class Wire {
-  posted = 0;
-  readonly fetch: Fetch;
-
-  constructor(inner: Fetch = fetch) {
-    this.fetch = (input, init) => {
-      if (new URL(String(input instanceof Request ? input.url : input)).pathname.endsWith('/confirm')) this.posted += 1;
-      return inner(input, init);
-    };
   }
 }
 
@@ -171,21 +150,30 @@ export interface DeskOptions extends HevnOptions {
 }
 
 export class Desk {
-  static readonly SPENDABLE = new Set<string>(['USDC', 'EURC', 'RD', 'USDC_ARB']);
+  static readonly SPENDABLE = new Set<string>(['USDC', 'EURC', 'RD']);
   static readonly PAGE = 50;
   static readonly MAX_PAGES = 10;
+  static readonly CONFIRM_DEADLINE_MS = 20_000;
   static readonly PRODUCTION_HOST = new URL(ENVIRONMENTS.production.apiUrl).host;
 
   readonly hevn: Hevn;
-  readonly signatures: Wire;
   readonly overrides: string[];
-  readonly confirmDeadlineMs?: number;
+  readonly confirmDeadlineMs: number;
+  readonly signed = new Set<string>();
+  pending: Order | null = null;
+  #confirms = 0;
 
   constructor(options: DeskOptions) {
-    this.signatures = new Wire(options.fetch);
-    this.hevn = new Hevn({ ...options, fetch: this.signatures.fetch });
+    const inner = options.fetch ?? fetch;
+    this.hevn = new Hevn({
+      ...options,
+      fetch: (input, init) => {
+        if (new URL(String(input instanceof Request ? input.url : input)).pathname.endsWith('/confirm')) this.#confirms += 1;
+        return inner(input, init);
+      },
+    });
     this.overrides = options.overrides ?? [];
-    this.confirmDeadlineMs = options.confirmDeadlineMs;
+    this.confirmDeadlineMs = options.confirmDeadlineMs ?? Desk.CONFIRM_DEADLINE_MS;
   }
 
   static address(value: string | null | undefined): Hex | undefined {
@@ -204,21 +192,28 @@ export class Desk {
     return Desk.sources(accounts).filter((row) => row.ref !== source.ref && (row.token === source.token || !Desk.sameToken(source, row)));
   }
 
-  static direct(source: AccountRow, contact: Contact): Hex | undefined {
-    return contact.crypto?.chain === 'base' && contact.crypto.token === source.token ? Desk.address(contact.crypto.address) : undefined;
+  static paysTo(transfer: TransferRequest): Hex | undefined {
+    if (transfer.kind === 'move') return Desk.sameToken(transfer.source, transfer.destination) ? Desk.address(transfer.destination.address) : undefined;
+    const { crypto } = transfer.contact;
+    return crypto?.chain === 'base' && crypto.token === transfer.source.token ? Desk.address(crypto.address) : undefined;
   }
 
-  static paysTo(transfer: Transfer | TransferRequest): Hex | undefined {
-    if (transfer.kind === 'payout') return Desk.direct(transfer.source, transfer.contact);
-    return Desk.sameToken(transfer.source, transfer.destination) ? Desk.address(transfer.destination.address) : undefined;
-  }
-
-  static exactDebit(transfer: Transfer): boolean {
+  static exactDebit(transfer: TransferRequest): boolean {
     return transfer.source.kind === 'sub' || Desk.paysTo(transfer) !== undefined;
   }
 
   static fees(estimate: PayoutPreview): MoneyAmount {
     return Money.sum([estimate.feeAmount ?? '0', estimate.fixedFee ?? '0']);
+  }
+
+  static bankLabel(rail: Rail): string {
+    return `${rail.product.toUpperCase()} · ${rail.method} · ${rail.currency} · ${rail.id ?? 'not active'}`;
+  }
+
+  static summary(order: Order): string {
+    const { transfer } = order;
+    const to = transfer.kind === 'payout' ? transfer.contact.name : `${transfer.destination.label} (${transfer.destination.token})`;
+    return `${Money.show(transfer.amount)} ${transfer.source.token} from ${transfer.source.label} to ${to}`;
   }
 
   static expectation(transfer: Transfer): CoSignExpectation {
@@ -267,6 +262,16 @@ export class Desk {
     return new URL(this.hevn.environment.apiUrl).host;
   }
 
+  farewell(): string[] {
+    if (!this.pending) return [];
+    const state = this.signed.has(this.pending.idempotencyKey) ? 'A signature was posted and its outcome is unknown.' : 'It was still being prepared.';
+    return [
+      `An unresolved payment was left open: ${Desk.summary(this.pending)}. ${state}`,
+      `Request key: ${this.pending.idempotencyKey}`,
+      'Check Activity before sending it again.',
+    ];
+  }
+
   async holdings(): Promise<Holdings> {
     const { own } = this.hevn;
     const [profile, balance, listed] = await Promise.all([
@@ -302,13 +307,16 @@ export class Desk {
     return this.pages((cursor) => this.hevn.own.contacts.list({ limit: Desk.PAGE, cursor }));
   }
 
-  async bankDetails(account: AccountRow): Promise<Rail[]> {
+  async banks(account: AccountRow): Promise<Rail[]> {
     const { banks } = this.hevn.own;
-    const { rails } = await banks.list();
-    if (account.kind === 'main') return rails.filter((rail) => rail.supportedAccounts.includes(account.ref as AccountKey));
-    const products = [...new Set(rails.filter((rail) => rail.supportedAccounts.includes(account.token as AccountKey)).map((rail) => rail.product))];
-    const read = await Promise.allSettled(products.map((product) => banks.get(product, { accountId: account.ref as AccountId })));
-    return read.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []));
+    const catalog = (await banks.list()).rails.filter((rail) => !rail.accountId);
+    if (account.kind === 'main') return catalog.filter((rail) => rail.supportedAccounts.includes(account.ref as AccountKey));
+    const accountId = account.ref as AccountId;
+    const opened = (await banks.list({ accountId })).rails;
+    const offered = catalog.filter(
+      (rail) => rail.supportedAccounts.includes(account.token as AccountKey) && !opened.some((mine) => mine.product === rail.product),
+    );
+    return [...opened, ...offered.map((rail): Rail => ({ ...rail, opened: false, status: null, id: null, accountId, requisites: null, blockers: [] }))];
   }
 
   requestBankDetails(account: AccountRow, product: string, idempotencyKey: string): Promise<Rail> {
@@ -327,12 +335,14 @@ export class Desk {
     return { ...request, estimate: await own.payouts.preview(request.option.method, request.amount) };
   }
 
-  async send(transfer: Transfer, idempotencyKey: string): Promise<Sent> {
+  async send(order: Order): Promise<SendResult> {
     const { own } = this.hevn;
+    const { transfer, idempotencyKey } = order;
     const { source, amount } = transfer;
     const expect = Desk.expectation(transfer);
     const options = { idempotencyKey, deadlineMs: this.confirmDeadlineMs };
-    const before = this.signatures.posted;
+    const before = this.#confirms;
+    this.pending = order;
     try {
       const { prepared, receipt } =
         transfer.kind === 'move'
@@ -342,38 +352,61 @@ export class Desk {
                 contactId: transfer.contact.id,
                 amount,
                 sourceAccount: source.ref,
-                bankId: transfer.bank?.id ?? undefined,
+                bankId: transfer.bank?.bankId,
                 paymentReference: transfer.paymentReference || undefined,
                 purpose: transfer.purpose || undefined,
               },
               expect,
               options,
             );
+      const earlier = this.signed.has(idempotencyKey);
+      if (this.#confirms > before) this.signed.add(idempotencyKey);
       const sent: Sent = {
         kind: transfer.kind,
         id: prepared.id,
         status: receipt.status,
-        authorization: prepared.approval ? prepared.authorization : 'none',
+        authorization: (prepared.approval && prepared.authorization) || (earlier ? 'earlier' : 'none'),
         transactionHash: receipt.transactionHash,
         failure: receipt.failure?.code,
       };
-      if (!prepared.approval && expect.quote) {
+      if (sent.authorization === 'none' && expect.quote) {
         try {
           this.hevn.verifier.quote(prepared.quote, { fromAmount: expect.quote.fromAmount, sourceAccount: expect.quote.sourceAccount });
         } catch (error) {
           sent.mismatch = error instanceof Error ? error.message.replace(' Nothing was signed.', '') : String(error);
         }
       }
-      return sent;
+      this.pending = null;
+      return { outcome: 'done', sent };
     } catch (error) {
-      throw new SendFailure(error, this.signatures.posted > before);
+      if (this.#confirms > before) this.signed.add(idempotencyKey);
+      if (!this.signed.has(idempotencyKey)) {
+        this.pending = null;
+        return { outcome: 'unsigned', error };
+      }
+      if (error instanceof HevnApiError && error.code === 'already_funded') {
+        this.pending = null;
+        const id = String(error.details.payoutId ?? error.details.swapId ?? '');
+        return {
+          outcome: 'done',
+          sent: {
+            kind: transfer.kind,
+            id,
+            status: 'settled',
+            authorization: 'earlier',
+            transactionHash: (error.details.transactionHash as string | undefined) ?? null,
+          },
+        };
+      }
+      return { outcome: 'unknown', error };
     }
   }
 
   async track(sent: Sent): Promise<Sent> {
     const { own } = this.hevn;
     const read = sent.kind === 'move' ? await own.swaps.get(sent.id) : await own.payouts.get(sent.id);
-    return { ...sent, status: read.status, transactionHash: read.transactionHash ?? sent.transactionHash, failure: read.failure?.code ?? sent.failure };
+    const status = read.status === 'awaitingSignature' ? sent.status : read.status;
+    return { ...sent, status, transactionHash: read.transactionHash ?? sent.transactionHash, failure: read.failure?.code ?? sent.failure };
   }
 
   async payin(draft: PayinDraft, idempotencyKey: string): Promise<PayinTicket> {
@@ -386,19 +419,13 @@ export class Desk {
     return { payin, instructions };
   }
 
-  faucet(account: AccountRow, amount: MoneyAmount, idempotencyKey: string): Promise<SandboxCredit> {
-    const input =
-      account.kind === 'main' ? { amount, token: account.ref as 'USDC' | 'EURC' | 'RD' | 'USDC_ARB' } : { amount, accountId: account.ref as AccountId };
-    return this.settled(() => this.sandbox().deposit(input, { idempotencyKey }));
-  }
-
-  async payoutBanks(source: AccountRow): Promise<Rail[]> {
-    const opened = source.kind === 'main' ? (await this.hevn.own.banks.list()).rails.filter((rail) => !rail.accountId) : await this.bankDetails(source);
-    return opened.filter((rail) => rail.status === 'active' && rail.id);
-  }
-
   verify(): Promise<unknown> {
     return this.sandbox().kybStatus({ status: 'approved' });
+  }
+
+  faucet(account: AccountRow, amount: MoneyAmount, idempotencyKey: string): Promise<SandboxCredit> {
+    const input = account.kind === 'main' ? { amount, token: account.ref as 'USDC' | 'EURC' | 'RD' } : { amount, accountId: account.ref as AccountId };
+    return this.settled(() => this.sandbox().deposit(input, { idempotencyKey }));
   }
 
   wire(bankId: string, input: { amount: MoneyAmount; remitter: string; paymentReference: string }, idempotencyKey: string): Promise<SandboxCredit> {
@@ -414,8 +441,13 @@ export class Desk {
     return this.hevn.own.sandbox;
   }
 
-  private settled(send: () => Promise<SandboxCredit>): Promise<SandboxCredit> {
-    return pollUntil(send, (credit) => credit.status !== 'submitted', { deadlineMs: 90_000 });
+  private async settled(send: () => Promise<SandboxCredit>): Promise<SandboxCredit> {
+    const until = Date.now() + 90_000;
+    for (let delay = 1_000; ; delay = Math.min(delay * 2, 8_000)) {
+      const credit = await send();
+      if (credit.status !== 'submitted' || Date.now() > until) return credit;
+      await new Promise((wake) => setTimeout(wake, delay));
+    }
   }
 
   private async pages<Item>(read: (cursor?: string) => Promise<Page<Item>>): Promise<Listing<Item>> {

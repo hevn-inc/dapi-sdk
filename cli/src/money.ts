@@ -2,7 +2,6 @@ import { Decimal, type MoneyAmount, type Transaction } from '@hevn/dapi-sdk';
 
 export class Money {
   static readonly TYPING = /^\d*(\.\d{0,6})?$/;
-  static readonly PASTED = /^\d{1,3}(,\d{3})+(\.\d+)?$/;
 
   static scale(value: MoneyAmount): number {
     return value.split('.')[1]?.length ?? 0;
@@ -47,8 +46,7 @@ export class Money {
   }
 
   static typed(current: string, input: string): string | null {
-    const piece = input.length > 1 && Money.PASTED.test(input) ? input.replaceAll(',', '') : input;
-    const next = current + piece;
+    const next = current + input;
     return Money.TYPING.test(next) ? next : null;
   }
 }

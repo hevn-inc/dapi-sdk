@@ -3,8 +3,8 @@ import { Box, Text, useAnimation, useApp, useInput, useStdout, useWindowSize } f
 
 import { Commands, type Command } from './commands.ts';
 import { TextInput } from './controls.tsx';
-import type { Desk } from './desk.ts';
-import { FocusContext, ShellContext, type Hint, type LockKind, type Order, type Shell } from './shell.ts';
+import { Desk } from './desk.ts';
+import { FocusContext, ShellContext, type Hint, type LockKind, type Shell } from './shell.ts';
 import { Terminal, type Capabilities } from './terminal.ts';
 import { BigText, KeyHint, Look, LookContext, Meter, Modal, Pill, ViewportContext, useLook, type Tone } from './ui.tsx';
 
@@ -13,6 +13,7 @@ export interface AppProps {
   capabilities: Capabilities;
   now?: () => number;
   armMs?: number;
+  pollMs?: number;
   start?: { section: string; intent?: string };
 }
 
@@ -24,9 +25,10 @@ export class Layout {
   static readonly SPLASH_MS = 1100;
   static readonly TOAST_MS = 4500;
   static readonly ARM_MS = 500;
+  static readonly POLL_MS = 4000;
 }
 
-export function App({ desk, capabilities, now = Date.now, armMs = Layout.ARM_MS, start }: AppProps) {
+export function App({ desk, capabilities, now = Date.now, armMs = Layout.ARM_MS, pollMs = Layout.POLL_MS, start }: AppProps) {
   const look = useMemo(() => new Look(capabilities), [capabilities]);
   const size = useWindowSize();
   const columns = size.columns || 100;
@@ -40,12 +42,11 @@ export function App({ desk, capabilities, now = Date.now, armMs = Layout.ARM_MS,
   const commands = Commands.available(desk.production);
 
   const [route, setRoute] = useState({ section: start?.section ?? 'home', intent: start?.intent, visit: 0 });
-  const [overlay, setOverlay] = useState<'palette' | 'keymap' | null>(null);
+  const [overlay, setOverlay] = useState<'palette' | 'keymap' | 'quit' | null>(null);
   const [query, setQuery] = useState('');
   const [picked, setPicked] = useState(0);
   const [hints, setHints] = useState<Hint[]>([]);
   const [toasted, setToasted] = useState<{ id: number; tone: Tone; text: string } | null>(null);
-  const [parked, park] = useState<Order | null>(null);
   const [locks, setLocks] = useState<Record<LockKind, number>>({ flow: 0, text: 0, modal: 0 });
   const [booted, setBooted] = useState(!capabilities.motion);
   const toastId = useRef(0);
@@ -67,10 +68,7 @@ export function App({ desk, capabilities, now = Date.now, armMs = Layout.ARM_MS,
     return () => setLocks((current) => ({ ...current, [kind]: current[kind] - 1 }));
   }, []);
   const copy = useCallback((text: string) => write(Terminal.clipboard(text)), [write]);
-  const shell = useMemo<Shell>(
-    () => ({ desk, now, armMs, sections: rail.length, parked, park, toast, go, hints: setHints, lock, copy }),
-    [desk, now, armMs, rail.length, parked, toast, go, lock, copy],
-  );
+  const shell = useMemo<Shell>(() => ({ desk, now, armMs, pollMs, toast, go, hints: setHints, lock, copy }), [desk, now, armMs, pollMs, toast, go, lock, copy]);
 
   useEffect(() => {
     const pending = timers.current;
@@ -98,9 +96,13 @@ export function App({ desk, capabilities, now = Date.now, armMs = Layout.ARM_MS,
     go(rail[(Math.max(0, at) + by + rail.length) % rail.length].id);
   };
 
+  const leave = () => (desk.pending ? setOverlay('quit') : exit());
+
   useInput((input, key) => {
-    if (tooSmall) return;
+    if (tooSmall) return key.ctrl && input === 'c' && !desk.pending ? exit() : undefined;
     if (!booted) return setBooted(true);
+    if (overlay === 'quit') return input === 'y' ? exit() : setOverlay(null);
+    if (key.ctrl && input === 'c') return leave();
     if (overlay === 'keymap') return setOverlay(null);
     if (overlay === 'palette') {
       if (key.escape) setOverlay(null);
@@ -113,7 +115,7 @@ export function App({ desk, capabilities, now = Date.now, armMs = Layout.ARM_MS,
     if (locks.text > 0) return;
     if (input === '/') return openPalette();
     if (input === '?') return setOverlay('keymap');
-    if (input === 'q') return exit();
+    if (input === 'q') return leave();
     if (locks.flow > 0) return;
     const digit = /^[1-9]$/.test(input) ? Number(input) : 0;
     if (digit && rail[digit - 1]) go(rail[digit - 1].id);
@@ -135,11 +137,15 @@ export function App({ desk, capabilities, now = Date.now, armMs = Layout.ARM_MS,
             <Box width={columns} height={rows} alignItems="center" justifyContent="center" flexDirection="column">
               <Text bold>HEVN needs a larger terminal</Text>
               <Text dimColor>{`At least ${Layout.MIN_COLUMNS}×${Layout.MIN_ROWS}, this one is ${columns}×${rows}. Resize the window to continue.`}</Text>
+              {desk.pending ? <Text color={look.tone('warn')}>A payment is in progress and is kept. Nothing is lost by resizing.</Text> : null}
             </Box>
-          ) : !booted ? (
-            <Splash columns={columns} rows={rows} production={desk.production} />
+          ) : null}
+          {!booted ? (
+            tooSmall ? null : (
+              <Splash columns={columns} rows={rows} production={desk.production} />
+            )
           ) : (
-            <Box width={columns} height={rows} flexDirection="column">
+            <Box width={columns} height={rows} flexDirection="column" display={tooSmall ? 'none' : 'flex'}>
               <Box
                 borderStyle={look.border}
                 borderColor={desk.production ? frame : undefined}
@@ -201,14 +207,32 @@ export function App({ desk, capabilities, now = Date.now, armMs = Layout.ARM_MS,
                 <Box flexDirection="column" flexGrow={1} flexBasis={0} borderStyle={look.border} borderDimColor paddingX={1} overflow="hidden">
                   <Box justifyContent="space-between" flexShrink={0}>
                     <Text bold>{section.title}</Text>
-                    {overlay ? <Text dimColor>{overlay === 'palette' ? 'Command palette' : 'Keyboard shortcuts'}</Text> : null}
+                    {overlay ? <Text dimColor>{overlay === 'palette' ? 'Command palette' : overlay === 'quit' ? 'Quit' : 'Keyboard shortcuts'}</Text> : null}
                   </Box>
                   <Box display={overlay ? 'none' : 'flex'} flexDirection="column" flexGrow={1}>
-                    <FocusContext.Provider value={!overlay}>
+                    <FocusContext.Provider value={!overlay && !tooSmall}>
                       <Screen key={`${section.id}:${route.visit}`} intent={route.intent} />
                     </FocusContext.Provider>
                   </Box>
                   {overlay === 'palette' ? <Palette matches={matches} total={commands.length} chosen={chosen} height={Math.max(4, paneHeight - 10)} /> : null}
+                  {overlay === 'quit' && desk.pending ? (
+                    <Modal
+                      title="A payment is not resolved yet"
+                      tone="warn"
+                      footer={
+                        <KeyHint
+                          items={[
+                            ['y', 'quit anyway'],
+                            ['any other key', 'stay'],
+                          ]}
+                        />
+                      }
+                    >
+                      <Text>{Desk.summary(desk.pending)}</Text>
+                      <Text>{`Request key ${desk.pending.idempotencyKey}`}</Text>
+                      <Text dimColor>If you quit, the key is printed on exit. Check Activity before sending this payment again.</Text>
+                    </Modal>
+                  ) : null}
                   {overlay === 'keymap' ? (
                     <Modal title="Keyboard shortcuts" footer={<Text dimColor>Press any key to close</Text>}>
                       {Commands.keymap(rail.length).map(([keys, label]) => (

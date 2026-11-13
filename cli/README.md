@@ -14,7 +14,7 @@ cd cli
 npm install
 export HEVN_KEY_PEM=./hevn-sandbox.pem HEVN_EMAIL=you@example.com
 npm start                          # or: npx hevn, after npm link
-npm start -- --env-file ../.env    # read the variables from a file you name
+npm start -- --env-file ../.env    # read the variables from a file you name; unknown options stop the app
 ```
 
 Node 22.18 or newer. The app is TypeScript with JSX, which Node's built-in type stripping does not cover,
@@ -90,7 +90,7 @@ Keys: digits, `Tab` / `Shift+Tab` and `←` `→` switch sections, `↑` `↓` m
 
 ## What happens when you sign
 
-Money can leave from the main account (USDC, EURC, RD, USDC on Arbitrum) or from a sub account. The signing
+Money can leave from the main account (USDC, EURC, RD) or from a sub account. The signing
 prompt shows the source account and its address, the destination in full (address, or IBAN / account number
 and the recipient id), the amount and token, the fee ceiling and the minimum received. `Esc` cancels and
 nothing is sent. In the sandbox `Enter` signs, half a second after the prompt opens; in production you press
@@ -109,20 +109,30 @@ you typed and what the prompt showed:
   HEVN and is not re-derived from what is signed. The prompt says so, and the receipt shows how the payment
   was signed.
 - A bank payout that cannot be priced beforehand is not offered for signing.
-- A bank payout from a sub account goes through a bank account opened on that same sub account, and the app
-  sends its `bnk_` id. With one such account it is used, with several you pick, and it is shown in the review
-  and in the prompt as "Paid through". With none, the wizard stops before the review and offers to request
-  bank details for that sub account in Deposit. A payout from the main account never carries a sub account's
-  bank; without a matching bank account of its own it lets HEVN pick by the recipient's currency. On-chain
-  payouts and moves need no bank account.
+- A payout to a bank recipient always goes through a bank account of the account that pays, and the app sends
+  its `bnk_` id. From a sub account it is a bank account opened on that sub account; from the main account it is
+  the one the recipient's payment options name. With one it is used, with several you pick, and it is shown in
+  the review and in the prompt as "Paid through". With none, the wizard stops before the review and offers to
+  request bank details for that account in Deposit. On-chain payouts and moves need no bank account.
 - A payment HEVN completes without asking for a signature is labelled "sent without a signature", and its
   booked terms are compared with what you approved.
 
 Every action that changes something carries one idempotency key, created when the order is built and kept
-with it. If the app refuses to sign, or the request is rejected before signing, nothing was sent and `r`
-retries with the same key. If a signature was posted and no final answer came back, the receipt says the
-outcome is unknown: the only choices are `r` (retry with the same key, which cannot pay twice) and `a`
-(check Activity), and the order with its key stays in the Send section until it resolves.
+with it.
+
+- If the app refuses to sign, or the request is rejected before any signature was posted, the receipt says
+  "nothing was signed"; `r` retries with the same key and `Esc` goes back to the review.
+- Once a signature was posted under a key, that key is remembered for the session. If no final answer comes
+  back, the receipt says the outcome is unknown, and it stays so through any later failure: the only choices
+  are `r` (retry with the same key, which cannot pay twice) and `a` (check Activity). A retry that finds the
+  payment already made shows its real status, marked "signed in an earlier attempt".
+- An accepted payment that settles slowly is shown as "Submitted, still settling" and followed until it
+  settles or fails.
+- An unresolved order survives leaving the Send section and resizing the terminal below the minimum. Quitting
+  with one open asks for confirmation, and on exit the payment, its request key and a reminder to check
+  Activity are printed to the terminal.
+
+Amounts take digits and a dot. A comma is never accepted, typed or pasted, and the field says so.
 
 ## Verifying a sandbox account
 
