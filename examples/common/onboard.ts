@@ -24,6 +24,7 @@ const upload = async (slot: string) => {
 };
 const companyPapers = [
   'certificate_of_incorporation',
+  'articles_of_association',
   'corporate_structure',
   'director_structure',
   'proof_of_address',

@@ -77,7 +77,7 @@ describe('an external-wallet client against the sandbox', { skip: typeof env ===
   const book = (target: ExternalWalletClient, source: ClientAccount, amount: string, step: string) =>
     contact(target).then((id) =>
       target.payouts.book(
-        { contactId: id, amount, sourceAccount: source.accountId, paymentReference: `E2E ${run}` },
+        { contactId: id, amount, sourceAccount: source.accountId, bankId: bank?.id ?? undefined, paymentReference: `E2E ${run}` },
         { transfer: { from: wallet.address, amount }, quote: { fromAmount: amount } },
         { idempotencyKey: `e2e-ext-${step}-${run}` },
       ),
@@ -282,6 +282,13 @@ describe('an external-wallet client against the sandbox', { skip: typeof env ===
   it('books a payout from the wallet and verifies the transfer it must send', async (t) => {
     if (!need(t, client, 'no client') || !need(t, account, 'no external account') || !need(t, bank, 'no virtual account, so no verified client to pay from'))
       return;
+    const unnamed = client.payouts.book(
+      { contactId: await contact(client), amount: SETTLED, sourceAccount: account.accountId },
+      { transfer: { from: wallet.address, amount: SETTLED }, quote: { fromAmount: SETTLED } },
+      { idempotencyKey: `e2e-ext-no-bank-${run}` },
+    );
+    await assert.rejects(unnamed, refusal(422, 'payout_bank_required'));
+
     funding = await book(client, account, SETTLED, 'settled');
     const { payout, transfer } = funding;
 

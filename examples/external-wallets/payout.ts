@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 
 import { DeveloperKey, Hevn, HevnApiError, IntentRefused, pollUntil, type Hex } from '../../src/index.ts';
 
-const [clientId, accountId, contactId, amount] = process.argv.slice(2);
-if (!clientId || !accountId || !contactId || !amount) {
-  console.error('usage: node examples/external-wallets/payout.ts <cl_…> <acc_…> <ct_…> <amount>');
+const [clientId, accountId, bankId, contactId, amount] = process.argv.slice(2);
+if (!clientId || !accountId || !bankId || !contactId || !amount) {
+  console.error('usage: node examples/external-wallets/payout.ts <cl_…> <acc_…> <bnk_…> <ct_…> <amount>');
   process.exit(1);
 }
 
@@ -18,7 +18,8 @@ console.log('paying from', account.accountId, account.chain, account.address, 'U
 try {
   // Nothing is signed with the developer key here. The SDK checks the instruction instead: chain, token contract, sender and amount.
   const { payout, transfer } = await client.payouts.book(
-    { contactId, amount, sourceAccount: account.accountId },
+    // A bank payout from an account names the bank account opened on that same account: the API refuses another one.
+    { contactId, amount, sourceAccount: account.accountId, bankId },
     { transfer: { from: account.address as Hex, amount }, quote: { fromAmount: amount } },
     { idempotencyKey: `example-wallet-payout-${randomUUID()}` },
   );

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { HexCheck } from './encoding.ts';
-import { APPROVAL_WINDOW_MS, ENVIRONMENTS, resolveEnvironment, type Environment, type EnvironmentName } from './environment.ts';
+import { API_SUFFIX, APPROVAL_WINDOW_MS, ENVIRONMENTS, resolveEnvironment, type Environment, type EnvironmentName } from './environment.ts';
 import { Http, HevnApiError, pollUntil, saveTo, Session, sleep, type Fetch, type PollOptions, type Query, type RequestOptions } from './http.ts';
 import type {
   AccountId,
@@ -357,6 +357,17 @@ export class IntegratorAccount extends HevnAccount {
     return Hevn.isAccountId(account) ? (await this.accounts.sub(account)).address : this.smartWallet();
   }
 
+  /** A confirm that answers `submitted` with a `pollUrl` is read there until it settles; confirming again is refused once the signature is used. */
+  private async readUntilSettled(receipt: Receipt, until: number): Promise<Receipt> {
+    const path = receipt.pollUrl!.slice(receipt.pollUrl!.indexOf(API_SUFFIX) + API_SUFFIX.length);
+    const read = await pollUntil(
+      () => this.get<Receipt>(path),
+      (current) => current.status === 'settled' || current.status === 'failed',
+      { deadlineMs: Math.max(until - Date.now(), 1_000) },
+    );
+    return { ...receipt, status: read.status, transactionHash: read.transactionHash ?? receipt.transactionHash, failure: read.failure ?? null };
+  }
+
   async confirmUntilSettled(path: string, signature: string, options: { deadlineMs?: number } = {}): Promise<Receipt> {
     const until = Date.now() + (options.deadlineMs ?? 180_000);
     let delay = 1_000;
@@ -365,6 +376,7 @@ export class IntegratorAccount extends HevnAccount {
       try {
         const receipt = await this.post<Receipt>(path, { signature, publicKey: this.hevn.key.publicKey });
         if (receipt.status !== 'submitted') return receipt;
+        if (receipt.pollUrl) return await this.readUntilSettled(receipt, until);
       } catch (error) {
         if (!(error instanceof HevnApiError)) {
           reason = (error as Error).message;

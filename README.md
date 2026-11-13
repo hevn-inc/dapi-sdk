@@ -113,6 +113,7 @@ payButton.onclick = async () => {
 - Call `HevnConnect.open()` synchronously inside the click handler, before any `await`, or the browser
   blocks the window. `link`, `sign` and `run` navigate it once the session URL is there. With
   `environment` or `appUrl` set, a session URL for another origin is refused with `invalid_session`.
+- `HevnConnect.open({ display: 'tab' })` opens HEVN in a new browser tab instead of a popup window.
 - The `redirectUri` page calls `HevnConnect.complete()` once. It hands the result back over a
   `BroadcastChannel` and closes the window; only the result carrying the session's `state` settles the
   call. A sign-in through Google cuts the window off from your page, so the result never travels
@@ -161,12 +162,17 @@ customer's wallet has to send.
 
 ```ts
 const { payout, transfer } = await client.payouts.book(
-  { contactId: 'ct_3K9…', amount: '250.00', sourceAccount: account.accountId },
+  { contactId: 'ct_3K9…', amount: '250.00', sourceAccount: account.accountId, bankId: 'bnk_7Lm…' },
   { transfer: { from: account.address, amount: '250.00' } },
   { idempotencyKey: 'order-1188' },
 );
 // transfer: { chain, chainId, token, tokenAddress, fromAddress, toAddress, amount, amountAtomic, expiresAt }
 ```
+
+A bank payout from an `acc_` account names the bank account it goes through: `bankId` must be a virtual account
+opened on that same account (`banks.open({ product, accountId })`). Without it the call answers
+`422 payout_bank_required`; a bank account of the main wallet or of another account answers
+`409 payout_bank_mismatch`. An on-chain payout needs no `bankId`.
 
 Have the wallet send `amountAtomic` of `tokenAddress` from `fromAddress` to `toAddress` before `expiresAt`. A
 transfer from any other address, or mined later, does not fund the payout. The payout stays `awaitingSignature`
@@ -226,7 +232,7 @@ await own.banks.open({ product: 'us', accountId: investor.accountId }); // accou
 await own.balance(); // accounts: [{ account: 'USDC', … }, { account: 'USDC', accountId: 'acc_…', … }]
 
 await own.payouts.send(
-  { contactId: 'ct_3K9…', amount: '250.00', sourceAccount: investor.accountId },
+  { contactId: 'ct_3K9…', amount: '250.00', sourceAccount: investor.accountId, bankId: 'bnk_7Lm…' }, // bankId: a bank contact only
   { debit: { token: 'USDC', amount: '250.00' } },
   { idempotencyKey: 'redemption-1188' },
 );
@@ -248,6 +254,11 @@ protected by co-signing answers `safe_mode_required`, and a sub account cannot b
 | `banks.open({ product, accountId: 'acc_…' })`                            | Receives the deposits of that virtual account. Products that cannot deliver to it answer `account_destination_unsupported`.                       |
 | `balance()`, `transactions.list({ accountId })`, `summary`, `export`     | One balance entry per sub account, carrying `accountId`; the ledger filtered to the account.                                                      |
 | `sandbox.deposit({ amount, accountId: 'acc_…' })`                        | Sandbox only: the faucet sends the token the sub account holds to its address.                                                                    |
+
+A bank payout from a sub account goes through a bank account opened on that sub account: pass its `bankId`, or
+the call answers `422 payout_bank_required`. A bank account of the main wallet or of another account answers
+`409 payout_bank_mismatch`, and so does a sub account's `bankId` on a payout from the main wallet. A payout from
+the main wallet without `bankId` lets HEVN pick by the recipient's currency; on-chain payouts and moves need none.
 
 Your own account can also hold external accounts (`own.accounts.register`); a payout from one answers `wallet`, and
 `own.payouts.send` returns its checked `transfer` when you pass a `transfer` expectation.
@@ -425,12 +436,12 @@ Every example is a short script for one realistic job, grouped by entry point.
 | `account.ts <cl> <address> [chain] [label] [keep\|archive]` | Registers an address as an external account, lists the client's accounts with their USDC balances, and optionally archives it                                                |
 | `bank.ts <cl> <acc> [product]`                              | Requests a virtual account that delivers to an external account, reads it back by `accountId` and lists the account's ledger rows                                            |
 | `payin.ts <cl> <acc> <refund> [amount] [chain] [currency]`  | Quotes an on-chain payin delivered to an external account, with the refund address, and prints the deposit instructions                                                      |
-| `payout.ts <cl> <acc> <ct> <amount>`                        | Books a payout funded by an external account, checks and prints the transfer its wallet must send, and waits for the payout to move on                                       |
+| `payout.ts <cl> <acc> <bnk> <ct> <amount>`                  | Books a payout funded by an external account, checks and prints the transfer its wallet must send, and waits for the payout to move on                                       |
 | **`examples/sub-accounts/`**                                | Sub accounts of your own account                                                                                                                                             |
 | `open.ts <label> [label …]`                                 | Opens one sub account per label (one per customer), lists the accounts of both kinds and prints the balance entry of each sub account                                        |
 | `bank.ts <label> [product]`                                 | Gives a customer a wallet address and account details of their own: opens the sub account, requests a virtual account on it and lists its ledger                             |
 | `move.ts <acc> <amount> [acc]`                              | Moves money from a sub account to your main wallet and back, and to another sub account                                                                                      |
-| `payout.ts <acc> <ct> <amount> [0xrecipient]`               | Pays a saved contact from a sub account, co-signing the debit with the developer key                                                                                         |
+| `payout.ts <acc> <ct> <amount> [bnk\|0xrecipient]`          | Pays a saved contact from a sub account (a bank contact through its `bnk_`), co-signing the debit with the developer key                                                     |
 | `rd.ts <label> [amount]`                                    | Opens a sub account that holds RD, requests a virtual account that settles in RD and moves RD into it from the main wallet (production: the sandbox issues no RD)            |
 | **`examples/own-account/`**                                 | Your own main wallet, signed with the developer key                                                                                                                          |
 | `payout.ts <ct> <amount> [0xrecipient]`                     | Pays a saved contact from your main wallet, checking the debit before signing                                                                                                |
@@ -447,6 +458,13 @@ node examples/common/login.ts
 node examples/sub-accounts/open.ts customer-1042
 node examples/external-wallets/account.ts cl_7YQ2Kf3mN8 0x8ba1f109551bD432803012645Ac136ddd64DBA72
 ```
+
+## Terminal app
+
+[`cli/`](cli/README.md) is a full-screen terminal app for your own integrator account, built on this SDK: balances,
+sub accounts, payments from the main wallet or a sub account, recipients, deposits and activity, with a signing
+prompt in front of every `payouts.send` and `swaps.send`. `cd cli && npm install && npm start` runs it with the same
+`HEVN_KEY_PEM` and `HEVN_EMAIL`; `npm run preview` shows the whole app on demo data without a key.
 
 ## Tests
 
