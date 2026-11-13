@@ -24,6 +24,7 @@
   "scripts": {
     "test": "node --test \"_tests/**/*.test.ts\"",
     "test:e2e": "node --test --test-concurrency=1 \"_tests/e2e/*.e2e.ts\"",
+    "test:e2e:own-account": "node --test _tests/e2e/own-account.e2e.ts",
     "test:e2e:sub-accounts": "node --test _tests/e2e/sub-accounts.e2e.ts",
     "test:e2e:external-wallets": "node --test _tests/e2e/external-wallets.e2e.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",

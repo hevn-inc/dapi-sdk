@@ -63,6 +63,13 @@ async function spawnExample(env: Sandbox, name: string, args: string[]): Promise
   }
 }
 
+/** Runs an example that is expected to refuse, and returns its output; any other exit code fails. */
+export async function exampleRefusal(env: Sandbox, name: string, args: string[], exitCode: number): Promise<string> {
+  const { code, output } = await spawnExample(env, name, args);
+  assert.equal(code, exitCode, `examples/${name}.ts exited ${code}, expected ${exitCode}\n${output}`);
+  return output;
+}
+
 /** The first capture group of `pattern` in an example's output. */
 export function field(output: string, pattern: RegExp): string {
   const value = output.match(pattern)?.[1];
@@ -78,6 +85,13 @@ export function micro(amount: string | number | null | undefined): number {
 /** Repeats one sandbox credit with its own `Idempotency-Key` while it answers `submitted`, slowly: each call counts against 60 money calls an hour. */
 export function settled<Credit extends { status: SandboxCredit['status'] }>(credit: () => Promise<Credit>): Promise<Credit> {
   return pollUntil(credit, (seen) => seen.status !== 'submitted', { deadlineMs: 240_000, firstMs: 5_000, capMs: 20_000 });
+}
+
+/** Tops the integrator's own main wallet up from the faucet when it holds less than `atLeast` USDC (at most 1: the faucet refuses a fuller wallet). */
+export async function fundOwnWallet(hevn: Hevn, atLeast: number): Promise<void> {
+  if ((await usdc(hevn.own)) >= atLeast * 1e6) return;
+  const idempotencyKey = `e2e-own-${Date.now()}`; // one key, so a repeated 202 resumes the same credit
+  await settled(() => hevn.own.sandbox.deposit({ amount: '1.00', token: 'USDC' }, { idempotencyKey }));
 }
 
 /** USDC on the account's main wallet, in micro-units. */

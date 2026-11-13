@@ -17,16 +17,16 @@ npm install github:hevn-inc/dapi-sdk
 Both integrations use the same API, the same developer key and the same sandbox. They differ in who holds the
 customer's wallet and who approves a payout. Sub accounts are a feature of your own account and work next to either.
 
-|                 | HEVN Connect (recommended)                                         | External wallets                                                    | Sub accounts of your own account                          |
-| --------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------- | --------------------------------------------------------- |
-| Use it when     | You have no wallet infrastructure; HEVN provides wallet and window | Your product already gives each customer a wallet; no HEVN screen   | You keep balances apart inside your own account           |
-| Entry point     | `hevn.connect`                                                     | `hevn.externalWallets`                                              | `hevn.own`                                                |
-| A client is     | Linked by its holder in the sign-in window: `connect.link(code)`   | Created by you, a company: `externalWallets.create(…)`              | n/a: this is your own account                             |
-| Handle          | `hevn.connect.client('cl_…')`                                      | `hevn.externalWallets.client('cl_…')`                               | `hevn.own`, no id to pass                                 |
-| Money sits on   | The client's main wallet at HEVN                                   | An external account: an address the customer holds                  | `own.accounts.open(…)` sub accounts of your own account   |
-| A payout        | `payouts.book(…)` → `authorization: "client"`, the holder signs    | `payouts.book(…)` → `authorization: "wallet"`, the wallet transfers | `payouts.send(…)` → `debit`, co-signed and confirmed here |
-| Swaps and moves | Priced only (`swaps.preview`)                                      | None                                                                | `swaps.send(…)`, moves between sub accounts included      |
-| HEVN enables    | Your integrator account                                            | Client creation, per integrator                                     | Your integrator account                                   |
+|                 | HEVN Connect (recommended)                                         | External wallets                                                    | Your own integrator account                                           |
+| --------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Use it when     | You have no wallet infrastructure; HEVN provides wallet and window | Your product already gives each customer a wallet; no HEVN screen   | You pay from your own balance, or keep balances apart in sub accounts |
+| Entry point     | `hevn.connect`                                                     | `hevn.externalWallets`                                              | `hevn.own`                                                            |
+| A client is     | Linked by its holder in the sign-in window: `connect.link(code)`   | Created by you, a company: `externalWallets.create(…)`              | n/a: this is your own account                                         |
+| Handle          | `hevn.connect.client('cl_…')`                                      | `hevn.externalWallets.client('cl_…')`                               | `hevn.own`, no id to pass                                             |
+| Money sits on   | The client's main wallet at HEVN                                   | An external account: an address the customer holds                  | Your main wallet and `own.accounts.open(…)` sub accounts              |
+| A payout        | `payouts.book(…)` → `authorization: "client"`, the holder signs    | `payouts.book(…)` → `authorization: "wallet"`, the wallet transfers | `payouts.send(…)` → `debit`, co-signed and confirmed here             |
+| Swaps and moves | Priced only (`swaps.preview`)                                      | None                                                                | `swaps.send(…)`, moves between sub accounts included                  |
+| HEVN enables    | Your integrator account                                            | Client creation, per integrator                                     | Your integrator account                                               |
 
 The handles differ where the API differs. The developer key signs only for your own integrator account and
 for no client's wallet, so a co-signed payout, a booked swap and a sub account exist on `hevn.own` only: on a client
@@ -183,17 +183,35 @@ as it came. An answer that is not `wallet` is refused with `authorization_kind`.
 A client created through the API has no wallet at HEVN: no swaps, no escrow, no sub accounts, and
 `balance()` has no row for an external account; read `accounts.get(accountId).balance`.
 
-## Sub accounts
+## Your integrator account
 
-`hevn.own` is your own integrator account. The developer key signs only for it, and it is there for sub accounts:
-it is not a way to hold or move a customer's money. For your customers use HEVN Connect, or external wallets when you
+`hevn.own` is your own integrator account. The developer key signs only for it: its main wallet and its sub
+accounts. It never signs for a customer's money; for your customers use HEVN Connect, or external wallets when you
 run your own wallet infrastructure. The routes need your own `cl_…` id in `X-Hevn-Account`; the handle takes it from
 the session, so there is nothing to look up.
 
+```ts
+const { own } = hevn;
+const { prepared, receipt } = await own.payouts.send(
+  { contactId: 'ct_3K9…', amount: '5.00' },
+  { debit: { token: 'USDC', amount: '5.00', address: '0x8f3b…' } },
+  { idempotencyKey: 'order-1187' },
+);
+console.log(prepared.id, receipt.status, receipt.transactionHash);
+
+await own.swaps.send(
+  { sourceAccount: 'USDC', destinationAccount: 'EURC', amount: '100' },
+  { debit: { token: 'USDC', amount: '100' }, intent: { smartWallet: await own.smartWallet() } },
+);
+```
+
 `own.payouts.send` and `own.swaps.send` run the whole loop: prepare, **verify**, sign, confirm. If any check fails
 they throw `IntentRefused`, which carries a `code` and `details`; nothing is signed and the confirm route is never
-called. The low-level pieces are there too: `payouts.create` / `payouts.verify` / `payouts.confirm`, or
-`IntentVerifier` and `DeveloperKey` with your own HTTP stack. The escrow routes are wrapped as `hevn.escrow`.
+called. An answer may be a `debit` or an `intent`; pass an expectation for each kind you accept. The low-level
+pieces are there too: `payouts.create` / `payouts.verify` / `payouts.confirm`, or `IntentVerifier` and
+`DeveloperKey` with your own HTTP stack. The escrow routes are wrapped as `hevn.escrow`.
+
+## Sub accounts
 
 A sub account is a further wallet on Base that HEVN opens inside your own account: its own address, balance, ledger
 and virtual accounts, controlled by the same keys as your main wallet ([docs](https://github.com/hevn-inc/docs/blob/main/sub-accounts/overview.mdx)). A
@@ -202,7 +220,6 @@ keeps signing with its one developer key. Use an external account when the custo
 themselves; use a sub account when the money stays under your control and you only need it kept apart.
 
 ```ts
-const { own } = hevn;
 const investor = await own.accounts.open({ label: 'investor-1042' });
 // { accountId: 'acc_…', kind: 'sub', asset: 'USDC', chain: 'base', address: '0x…', label, balance, syncedAt, createdAt }
 await own.banks.open({ product: 'us', accountId: investor.accountId }); // account details of this investor
@@ -415,6 +432,13 @@ Every example is a short script for one realistic job, grouped by entry point.
 | `move.ts <acc> <amount> [acc]`                              | Moves money from a sub account to your main wallet and back, and to another sub account                                                                                      |
 | `payout.ts <acc> <ct> <amount> [0xrecipient]`               | Pays a saved contact from a sub account, co-signing the debit with the developer key                                                                                         |
 | `rd.ts <label> [amount]`                                    | Opens a sub account that holds RD, requests a virtual account that settles in RD and moves RD into it from the main wallet (production: the sandbox issues no RD)            |
+| **`examples/own-account/`**                                 | Your own main wallet, signed with the developer key                                                                                                                          |
+| `payout.ts <ct> <amount> [0xrecipient]`                     | Pays a saved contact from your main wallet, checking the debit before signing                                                                                                |
+| `sandbox-transfer.ts <cl_to> [amount]`                      | A faucet credit to your main wallet, then an on-chain payout to a client                                                                                                     |
+| `bank-payout.ts [amount] [settled\|refunded\|failed]`       | Saves a SEPA beneficiary, prices it, pays it, and moves the partner side (sandbox)                                                                                           |
+| `payroll.ts <run-id> [amount]`                              | Pays two contractors with keys derived from the run, so re-driving a run never pays twice                                                                                    |
+| `swap.ts [from] [to] [amount]`                              | Previews and books a swap between the accounts of your main wallet; refused in the sandbox                                                                                   |
+| `arb-account.ts [amount]`                                   | Reads the `USDC_ARB` account (USDC on Arbitrum, at your main wallet's address), where to deposit to it, its ledger rows, and the refusal to spend from it                    |
 
 ```bash
 export HEVN_KEY_PEM=./hevn-sandbox.pem HEVN_EMAIL=integrator@example.com  # HEVN_ENV=production for prod
@@ -438,16 +462,23 @@ entry points apart.
 
 ### End to end, against the sandbox
 
-The two e2e suites call the live sandbox and move testnet money. They read `HEVN_EMAIL` and `HEVN_KEY_PEM` from the
+The e2e suites call the live sandbox and move testnet money. They read `HEVN_EMAIL` and `HEVN_KEY_PEM` from the
 environment or `./.env` (`HEVN_KEY_PEM` there may also hold the PEM inline), and skip as a whole without them.
 The harness is `_tests/e2e/harness.ts`. Every suite stays inside the sandbox limits: 0.10–1 per bank credit, a
 faucet that only tops up a wallet holding less than 1, at most 1 per payout, 60 money calls an hour.
 
-| Command                             | Suite                     | What it needs beyond the credentials                                                                               |
-| ----------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `npm run test:e2e:sub-accounts`     | `sub-accounts.e2e.ts`     | A main wallet protected by co-signing. A verified integrator account for the virtual-account step                  |
-| `npm run test:e2e:external-wallets` | `external-wallets.e2e.ts` | The client-creation grant (or `E2E_EXTERNAL_CLIENT_ID`). `E2E_FUNDER_KEY` for the two steps that send the transfer |
-| `npm run test:e2e`                  | Both, one after another   |                                                                                                                    |
+| Command                             | Suite                                              | What it needs beyond the credentials                                                                               |
+| ----------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `npm run test:e2e:sub-accounts`     | `sub-accounts.e2e.ts`                              | A main wallet protected by co-signing. A verified integrator account for the virtual-account step                  |
+| `npm run test:e2e:external-wallets` | `external-wallets.e2e.ts`                          | The client-creation grant (or `E2E_EXTERNAL_CLIENT_ID`). `E2E_FUNDER_KEY` for the two steps that send the transfer |
+| `npm run test:e2e:own-account`      | `own-account.e2e.ts`: runs `examples/own-account/` | An integrator account that may pay a bank contact, for the bank payout and payroll steps                           |
+| `npm run test:e2e`                  | All three, one after another                       |                                                                                                                    |
+
+**Own account** (`own-account.e2e.ts`) runs the scripts in `examples/own-account/` as child processes and checks the
+money afterwards: a 0.10 payout from your main wallet to a fresh address (read on chain through
+`_tests/e2e/wallet.ts`), a transfer to a ready client when there is one, a SEPA payout settled and another refunded,
+a payroll run driven twice that pays once, the `USDC_ARB` account, and the swap refusal. The main wallet is topped up
+from the faucet when it runs low.
 
 **Sub accounts** (`sub-accounts.e2e.ts`) runs on your own account: opens two USDC sub accounts (the same two on every
 run: they are found again by label, `E2E_SUB_LABEL`, default `e2e-sub`), reads them, credits one from the faucet with
