@@ -40,7 +40,14 @@ export interface Requisites {
   state: string;
 }
 
+export interface Blocker {
+  code: string;
+  field: string;
+  message: string;
+}
+
 export interface Rail {
+  product: string;
   rail: string;
   currency: string;
   railCurrency: string;
@@ -52,24 +59,11 @@ export interface Rail {
   minimumDeposit: string | null;
   id: string | null;
   requisites: Requisites | null;
+  blockers: Blocker[];
 }
 
 export interface RailList {
   rails: Rail[];
-}
-
-export interface Blocker {
-  code: string;
-  field: string;
-  message: string;
-}
-
-export interface Requirements {
-  rail: string;
-  available: boolean;
-  blockers: Blocker[];
-  kybStatus: string;
-  kycStatus: string;
 }
 
 export interface Payout {

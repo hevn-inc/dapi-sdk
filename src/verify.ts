@@ -4,6 +4,7 @@ import { Decimal, HexCheck } from './encoding.ts';
 import { APPROVAL_WINDOW_MS, TOKENS, type Environment } from './environment.ts';
 import type {
   Approval,
+  ClientAccount,
   CoSignable,
   CoSignExpectation,
   Debit,
@@ -12,13 +13,19 @@ import type {
   ExpectedEscrowAction,
   ExpectedIntent,
   ExpectedQuote,
+  ExpectedTransfer,
   Hex as HexString,
   Intent,
   LoginChallenge,
   PersonalSignRpc,
   Quote,
   SecpSignRpc,
+  SubAccount,
+  Swap,
+  SwapCreateInput,
+  WalletTransfer,
 } from './intents.ts';
+import { UserOperation } from './operation.ts';
 import { AuthorizationPayload, IntentRefused, type DecodedAuthorization } from './payload.ts';
 
 export interface VerifierOptions {
@@ -117,7 +124,7 @@ export class IntentVerifier {
     if (prepared.authorization === 'debit') {
       if (!expected.debit) throw new IntentRefused('authorization_kind', 'The approval authorizes a debit, and no expected debit was given.');
       if (prepared.intent) throw new IntentRefused('authorization_kind', 'A debit approval also carries intent terms.');
-      this.debit(prepared.debit, expected.debit);
+      this.debit(prepared.debit, decoded.request.body.params.hash, expected.debit);
       return decoded;
     }
 
@@ -131,7 +138,71 @@ export class IntentVerifier {
     throw new IntentRefused('authorization_kind', `Unknown authorization ${String(prepared.authorization)}.`);
   }
 
-  debit(debit: Debit | null | undefined, expected: ExpectedDebit): Debit {
+  walletTransfer(prepared: CoSignable, expected: CoSignExpectation): WalletTransfer {
+    if (prepared.authorization !== 'wallet') {
+      throw new IntentRefused('authorization_kind', `The response authorizes a ${String(prepared.authorization)}, not a wallet transfer.`, {
+        authorization: prepared.authorization,
+      });
+    }
+    if (!expected.transfer || (expected.allow && !expected.allow.includes('wallet'))) {
+      throw new IntentRefused('authorization_kind', 'The payout is funded by a wallet transfer, which this payment did not expect.', {
+        authorization: prepared.authorization,
+      });
+    }
+    if (prepared.approval || prepared.debit || prepared.intent) {
+      throw new IntentRefused('authorization_kind', 'A wallet-funded payout also carries something to sign.');
+    }
+    if (expected.quote) this.quote(prepared.quote, expected.quote);
+    return this.transfer(prepared.transfer, expected.transfer);
+  }
+
+  transfer(transfer: WalletTransfer | null | undefined, expected: ExpectedTransfer): WalletTransfer {
+    if (!transfer) throw new IntentRefused('transfer_mismatch', 'The payout is funded by a wallet transfer, and the response does not describe it.');
+    const mismatch = (field: string, actual: unknown, wanted: unknown) =>
+      new IntentRefused('transfer_mismatch', `transfer.${field} is ${String(actual)}, expected ${String(wanted)}.`, { field, actual, expected: wanted });
+
+    if (transfer.chainId !== this.environment.chainId) throw mismatch('chainId', transfer.chainId, this.environment.chainId);
+    const symbol = expected.token ?? 'USDC';
+    if (transfer.token !== symbol) throw mismatch('token', transfer.token, symbol);
+    const token = TOKENS[transfer.token];
+    const contract = token?.addresses[transfer.chainId];
+    if (!token || !contract) throw mismatch('token', transfer.token, Object.keys(TOKENS).join(' or '));
+    if (!HexCheck.isAddress(transfer.tokenAddress) || !HexCheck.same(transfer.tokenAddress, contract)) {
+      throw mismatch('tokenAddress', transfer.tokenAddress, contract);
+    }
+    if (!HexCheck.isAddress(expected.from)) throw mismatch('fromAddress', transfer.fromAddress, 'a 20-byte expected address');
+    if (!HexCheck.isAddress(transfer.fromAddress) || !HexCheck.same(transfer.fromAddress, expected.from)) {
+      throw mismatch('fromAddress', transfer.fromAddress, expected.from);
+    }
+    if (!HexCheck.isAddress(transfer.toAddress) || HexCheck.same(transfer.toAddress, transfer.fromAddress) || HexCheck.same(transfer.toAddress, contract)) {
+      throw mismatch('toAddress', transfer.toAddress, 'an address other than the source account and the token contract');
+    }
+    if (!/^\d+$/.test(transfer.amountAtomic)) throw mismatch('amountAtomic', transfer.amountAtomic, 'an integer');
+
+    const atomic = BigInt(transfer.amountAtomic);
+    let described: bigint;
+    try {
+      described = Decimal.toUnits(transfer.amount, token.decimals);
+    } catch {
+      throw mismatch('amount', transfer.amount, 'a decimal amount');
+    }
+    if (described !== atomic) throw mismatch('amountAtomic', transfer.amountAtomic, `${described} (transfer.amount ${transfer.amount})`);
+    if (atomic <= 0n) throw mismatch('amount', transfer.amount, 'a positive amount');
+    if (expected.amount !== undefined) {
+      let wanted: bigint;
+      try {
+        wanted = Decimal.toUnits(expected.amount, token.decimals);
+      } catch {
+        throw mismatch('amount', transfer.amount, expected.amount);
+      }
+      if (atomic !== wanted) throw mismatch('amount', transfer.amount, expected.amount);
+    }
+    const expiresAt = Date.parse(transfer.expiresAt);
+    if (!Number.isFinite(expiresAt) || expiresAt <= this.#now()) throw mismatch('expiresAt', transfer.expiresAt, 'a moment in the future');
+    return transfer;
+  }
+
+  debit(debit: Debit | null | undefined, signedHash: HexString, expected: ExpectedDebit): Debit {
     if (!debit) throw new IntentRefused('debit_mismatch', 'The approval authorizes a debit, and the response does not describe it.');
     const mismatch = (field: string, actual: unknown, wanted: unknown) =>
       new IntentRefused('debit_mismatch', `debit.${field} is ${String(actual)}, expected ${String(wanted)}.`, { field, actual, expected: wanted });
@@ -156,6 +227,19 @@ export class IntentVerifier {
     if (described !== atomic) throw mismatch('amountAtomic', debit.amountAtomic, `${described} (debit.amount ${debit.amount})`);
     if (atomic !== wanted) throw mismatch('amount', debit.amount, expected.amount);
     if (atomic <= 0n) throw mismatch('amount', debit.amount, 'a positive amount');
+
+    const contract = token.addresses[debit.chainId];
+    if (!contract) throw mismatch('token', debit.token, `a token with a contract on chain ${debit.chainId}`);
+    if (!HexCheck.isAddress(debit.sourceAddress)) throw mismatch('sourceAddress', debit.sourceAddress, 'a 20-byte address');
+    if (expected.from !== undefined && !HexCheck.same(debit.sourceAddress, expected.from)) throw mismatch('sourceAddress', debit.sourceAddress, expected.from);
+    UserOperation.verify(debit.operation, {
+      signedHash,
+      chainId: this.environment.chainId,
+      source: debit.sourceAddress,
+      token: contract,
+      to: debit.address,
+      amount: atomic,
+    });
     return debit;
   }
 
@@ -179,6 +263,30 @@ export class IntentVerifier {
       });
     }
     return intent;
+  }
+
+  subAccount(account: ClientAccount | null | undefined, accountId: string): SubAccount {
+    const refuse = (field: string, actual: unknown, wanted: unknown) =>
+      new IntentRefused('account_mismatch', `account.${field} is ${String(actual)}, expected ${String(wanted)}.`, { field, actual, expected: wanted });
+
+    if (account?.accountId !== accountId) throw refuse('accountId', account?.accountId, accountId);
+    if (account.kind !== 'sub') throw refuse('kind', account.kind, 'sub');
+    if (account.chain !== 'base') throw refuse('chain', account.chain, 'base');
+    if (!HexCheck.isAddress(account.address)) throw refuse('address', account.address, 'a 20-byte address');
+    return account as SubAccount;
+  }
+
+  move(swap: Swap, expected: Pick<SwapCreateInput, 'sourceAccount' | 'destinationAccount'>): Swap {
+    const refuse = (field: string, actual: unknown, wanted: unknown) =>
+      new IntentRefused('account_mismatch', `${field} is ${String(actual)}, expected ${String(wanted)}.`, { field, actual, expected: wanted });
+
+    if (swap.sourceAccount !== expected.sourceAccount) throw refuse('sourceAccount', swap.sourceAccount, expected.sourceAccount);
+    if (swap.destinationAccount !== expected.destinationAccount) throw refuse('destinationAccount', swap.destinationAccount, expected.destinationAccount);
+    const quote = this.quote(swap.quote, {});
+    if (quote.toCurrency !== quote.fromCurrency) throw refuse('quote.toCurrency', quote.toCurrency, quote.fromCurrency);
+    if (!Decimal.equal(quote.toAmount, quote.fromAmount)) throw refuse('quote.toAmount', quote.toAmount, quote.fromAmount);
+    if (quote.feeAmount != null && !Decimal.equal(quote.feeAmount, '0')) throw refuse('quote.feeAmount', quote.feeAmount, '0');
+    return swap;
   }
 
   quote(quote: Quote | null | undefined, expected: ExpectedQuote): Quote {

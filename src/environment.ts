@@ -49,9 +49,15 @@ export const TOKENS: Readonly<Record<string, TokenSpec>> = {
     decimals: 6,
     addresses: { 8453: '0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42', 84532: '0x808456652fdb597867f38412077A9182bf77359F' },
   },
+  RD: {
+    symbol: 'RD',
+    decimals: 6,
+    addresses: { 8453: '0x3788806fF15b639146A0309218190572FF365059' },
+  },
 };
 
 export const ENTRY_POINT_V06 = '0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789';
+export const SMART_WALLET_FACTORY = '0x0BA5ED0c6AA8c49038F819E587E2633c4A9F428a';
 
 export const APPROVAL_WINDOW_MS = {
   payout: 120_000,

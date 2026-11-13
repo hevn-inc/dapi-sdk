@@ -51,7 +51,7 @@ export function Dashboard({ appUrl, onSignOut }: { appUrl: string; onSignOut: ()
         <BalanceHero balance={balance} onDeposited={moneyMoved} />
         <Verification kyb={kyb} onChanged={() => void Promise.all([kyb.reload(), banks.reload()])} />
         <div className="columns">
-          <BankAccounts banks={banks} kybStatus={kyb.data?.status ?? null} />
+          <BankAccounts banks={banks} />
           <SendToWallet appUrl={appUrl} available={balance.data?.accounts ?? []} onSettled={moneyMoved} />
         </div>
         <Activity activity={activity} />

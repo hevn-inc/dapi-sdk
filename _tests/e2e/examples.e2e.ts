@@ -1,9 +1,10 @@
 // Live sandbox: runs every example end to end on the first two ready clients and checks balance changes through the SDK.
 // Run: npm run test:e2e
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { before, describe, it } from 'node:test';
 
-import type { Client, Hevn } from '../../src/index.ts';
+import { HevnApiError, type Client, type Hevn } from '../../src/index.ts';
 
 import { connect, example, existingClients, field, sandbox, usdc, usdcChange, type Sandbox } from './harness.ts';
 
@@ -54,6 +55,15 @@ describe('examples against the sandbox', { skip: typeof env === 'string' ? env :
     assert.equal(settlement, 'false');
     assert.match(out, /^ledger USDC_ARB rows \d+$/m);
     assert.match(out, /^swap from USDC_ARB refused 422 account_not_supported$/m);
+  });
+
+  it('external-account.ts registers an address on Base, lists it and archives it', async () => {
+    const address = `0x${randomBytes(20).toString('hex')}`;
+    const out = await example(sbx, 'external-account', [a.id, address, 'base', 'e2e wallet', 'archive']);
+    const accountId = field(out, /^account (acc_\S+) base /m);
+    assert.match(out, new RegExp(`^listed ${accountId} base `, 'm'));
+    assert.match(out, new RegExp(`^archived ${accountId}$`, 'm'));
+    await assert.rejects(hevn.actingAs(a.id).accounts.get(accountId), (error: unknown) => error instanceof HevnApiError && error.status === 404);
   });
 
   // A ends each run where it started, so the faucet (wallets under 1 USDC only) keeps funding it.

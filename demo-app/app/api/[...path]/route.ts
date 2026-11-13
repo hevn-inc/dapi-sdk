@@ -38,12 +38,8 @@ const router = new Router()
   .post('kyb/run', ({ client }) => new SandboxKyb(client).pass())
 
   .get('banks', ({ client }) => client.banks.list())
-  .get('banks/:rail', ({ client, params }) => client.banks.get(params.rail))
-  .get('banks/:rail/requirements', ({ client, params }) => client.banks.requirements(params.rail))
-  .post('banks/:rail', async ({ client, params }) => {
-    await client.banks.open({ rail: params.rail }, { idempotencyKey: randomUUID() });
-    return client.banks.get(params.rail);
-  })
+  .get('banks/:product', ({ client, params }) => client.banks.get(params.product))
+  .post('banks/:product', ({ client, params }) => client.banks.open({ product: params.product }, { idempotencyKey: randomUUID() }))
 
   // A payout to a wallet: save the address as a contact, create the payout, and hand back a session the visitor signs in HEVN.
   .post('payouts', async ({ client, partner, body }) => {

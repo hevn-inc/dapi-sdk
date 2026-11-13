@@ -2,7 +2,7 @@ import { HevnConnectError } from '@hevn/dapi-sdk/browser';
 
 import type { Call } from '@/app/api/calls';
 
-import type { Balance, CreatedPayout, Kyb, Me, Payout, Rail, RailList, Requirements, TransactionPage } from './types';
+import type { Balance, CreatedPayout, Kyb, Me, Payout, Rail, RailList, TransactionPage } from './types';
 
 export interface LogEntry extends Call {
   source: 'hevn' | 'window';
@@ -75,8 +75,7 @@ export class DemoApi {
   runKyb = () => this.post<Kyb>('kyb/run');
 
   banks = () => this.get<RailList>('banks');
-  bankRequirements = (rail: string) => this.get<Requirements>(`banks/${encodeURIComponent(rail)}/requirements`);
-  openBank = (rail: string) => this.post<Rail>(`banks/${encodeURIComponent(rail)}`);
+  openBank = (product: string) => this.post<Rail>(`banks/${encodeURIComponent(product)}`);
 
   sendToWallet = (address: string, amount: string) => this.post<CreatedPayout>('payouts', { address, amount });
   payout = (id: string) => this.get<Payout>(`payouts/${encodeURIComponent(id)}`);

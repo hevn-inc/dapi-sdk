@@ -44,8 +44,8 @@ describe('a client company against the sandbox', { skip: typeof env === 'string'
     assert.match(out, new RegExp(`^kyb status approved ${attempt}$`, 'm'));
   });
 
-  it('open-rail.ts opens a EUR SEPA virtual account in the client’s own name', async () => {
-    const out = await example(sbx, 'open-rail', [company.id, 'EUR', 'sepa']);
+  it('open-rail.ts opens the eu product, a EUR SEPA virtual account in the client’s own name', async () => {
+    const out = await example(sbx, 'open-rail', [company.id, 'eu']);
     assert.equal(field(out, /^rail \S+ (\S+) bnk_/m), 'active');
     assert.match(out, new RegExp(`^pay to ${company.name} .*"iban":"[A-Z]{2}\\d{2}`, 'm'));
   });

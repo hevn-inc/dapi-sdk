@@ -12,7 +12,10 @@ export type RefusalCode =
   | 'approval_window'
   | 'authorization_kind'
   | 'debit_mismatch'
+  | 'operation_mismatch'
   | 'intent_mismatch'
+  | 'transfer_mismatch'
+  | 'account_mismatch'
   | 'quote_mismatch'
   | 'challenge_mismatch'
   | 'escrow_mismatch';

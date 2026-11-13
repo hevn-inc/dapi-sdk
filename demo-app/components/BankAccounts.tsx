@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 
 import { api } from '@/client/api';
 import { Format } from '@/client/format';
-import type { Rail, RailList, Requirements } from '@/client/types';
+import type { Rail, RailList } from '@/client/types';
 import type { Resource } from '@/client/useResource';
 
 import { StatusBadge } from './StatusBadge';
@@ -22,34 +22,16 @@ const FIELD_LABEL: Record<string, string> = {
   paymentKey: 'Payment key',
 };
 
-export function BankAccounts({ banks, kybStatus }: { banks: Resource<RailList>; kybStatus: string | null }) {
+export function BankAccounts({ banks }: { banks: Resource<RailList> }) {
   const rails = banks.data?.rails ?? [];
   const opened = rails.filter((rail) => rail.opened);
   const closed = rails.filter((rail) => !rail.opened);
   const [selected, setSelected] = useState('');
-  const [requirements, setRequirements] = useState<Requirements | null>(null);
-  const [checking, setChecking] = useState(false);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const choice = closed.some((rail) => rail.rail === selected) ? selected : (closed[0]?.rail ?? '');
+  const choice = closed.some((rail) => rail.product === selected) ? selected : (closed[0]?.product ?? '');
   const reload = banks.reload;
   const preparing = opened.some((rail) => rail.status === 'preparing' || !rail.requisites);
-
-  useEffect(() => {
-    if (!choice) return;
-    let current = true;
-    setChecking(true);
-    setRequirements(null);
-    setError(null);
-    api
-      .bankRequirements(choice)
-      .then((found) => current && setRequirements(found))
-      .catch((failure) => current && setError(api.describe(failure)))
-      .finally(() => current && setChecking(false));
-    return () => {
-      current = false;
-    };
-  }, [choice, kybStatus]);
 
   useEffect(() => {
     if (!preparing) return;
@@ -86,7 +68,7 @@ export function BankAccounts({ banks, kybStatus }: { banks: Resource<RailList>; 
       ) : (
         <ul className="accounts">
           {opened.map((rail) => (
-            <AccountDetails key={rail.rail} rail={rail} />
+            <AccountDetails key={rail.id ?? rail.product} rail={rail} />
           ))}
         </ul>
       )}
@@ -99,27 +81,13 @@ export function BankAccounts({ banks, kybStatus }: { banks: Resource<RailList>; 
             <span>Currency and network</span>
             <select value={choice} onChange={(event) => setSelected(event.target.value)}>
               {closed.map((rail) => (
-                <option key={rail.rail} value={rail.rail}>
+                <option key={rail.product} value={rail.product}>
                   {rail.currency} {rail.method.toUpperCase()}, credited as {rail.railCurrency}
                 </option>
               ))}
             </select>
           </label>
-          {checking ? (
-            <p className="fineprint">Checking what this account needs…</p>
-          ) : requirements && !requirements.available ? (
-            <div className="notice wait">
-              <p>Before you can open it:</p>
-              <ul>
-                {requirements.blockers.map((blocker) => (
-                  <li key={blocker.code + blocker.field}>{blocker.message}</li>
-                ))}
-              </ul>
-            </div>
-          ) : requirements ? (
-            <p className="fineprint">Ready to open.</p>
-          ) : null}
-          <button className="button primary" onClick={open} disabled={opening || checking || !requirements?.available}>
+          <button className="button primary" onClick={open} disabled={opening || !choice}>
             {opening ? 'Opening…' : 'Open account'}
           </button>
         </div>
@@ -183,6 +151,15 @@ function AccountDetails({ rail }: { rail: Rail }) {
             </div>
           ))}
         </dl>
+      ) : rail.blockers.length > 0 ? (
+        <div className="notice wait">
+          <p>Before these details are ready:</p>
+          <ul>
+            {rail.blockers.map((blocker) => (
+              <li key={blocker.code + blocker.field}>{blocker.message}</li>
+            ))}
+          </ul>
+        </div>
       ) : (
         <p className="fineprint">Your account details are being prepared. This page checks again every few seconds.</p>
       )}

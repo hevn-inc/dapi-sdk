@@ -10,9 +10,6 @@ interface Balance {
   baseSmartWallet: string | null;
   accounts: { account: string; balance: string; usdValue: string }[];
 }
-interface Chains {
-  chains: { chain: string; chainId: number | null; settlement: boolean; tokens: { symbol: string; address: string | null; account?: string }[] }[];
-}
 
 const hevn = Hevn.connect({ key: DeveloperKey.fromEnv(), email: process.env.HEVN_EMAIL ?? '' });
 const client = hevn.actingAs(clientId);
@@ -27,7 +24,7 @@ if (!held) {
 console.log('account USDC_ARB', held.balance, held.usdValue);
 
 // The catalog names the chain and contract to send to; the wallet address is the same as on Base.
-const { chains } = await hevn.get<Chains>('/chains');
+const { chains } = await hevn.catalog.chains();
 const arb = chains.find((chain) => chain.tokens.some((token) => token.account === 'USDC_ARB'));
 const usdc = arb?.tokens.find((token) => token.account === 'USDC_ARB');
 if (!arb || !usdc) throw new Error('the catalog names no chain for USDC_ARB');

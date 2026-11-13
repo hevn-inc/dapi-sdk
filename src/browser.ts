@@ -26,6 +26,10 @@ export interface SignResult {
   reference: string | null;
 }
 
+export interface VerifyResult {
+  status: string;
+}
+
 export class HevnConnectError extends Error {
   override name = 'HevnConnectError';
   readonly code: string;
@@ -99,6 +103,11 @@ export class HevnConnectWindow {
       payoutId: HevnConnectWindow.required(result, 'payout'),
       reference: result.reference ?? null,
     };
+  }
+
+  async verify(sessionUrl: string, options: HevnConnectRunOptions = {}): Promise<VerifyResult> {
+    const result = await this.run(sessionUrl, options);
+    return { status: HevnConnectWindow.required(result, 'status') };
   }
 
   close(): void {

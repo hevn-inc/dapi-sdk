@@ -87,6 +87,17 @@ describe('HevnConnect', () => {
     await assert.rejects(refused, (error: unknown) => error instanceof HevnConnectError && error.code === 'access_denied');
   });
 
+  it('reports where an identity verification stands when the window returns', async () => {
+    const popup = new FakePopup();
+    browser(popup);
+    const hevn = HevnConnect.open({ environment: 'sandbox' });
+
+    const verified = hevn.verify(session('verify-1'));
+    await navigated(popup);
+    callback('https://partner.example/kyc-done?status=approved&state=verify-1');
+    assert.deepEqual(await verified, { status: 'approved' });
+  });
+
   it('hands the email typed in the partner UI to the window as a sign-in hint', async () => {
     const popup = new FakePopup();
     browser(popup);

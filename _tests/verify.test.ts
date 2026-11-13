@@ -2,14 +2,20 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
+  Abi,
   AuthorizationPayload,
   CanonicalJson,
   IntentRefused,
   IntentVerifier,
+  TOKENS,
+  UserOperation,
   type CoSignExpectation,
   type Debit,
+  type DebitOperation,
   type EscrowActionResult,
+  type Hex,
   type RefusalCode,
+  type WalletTransfer,
 } from '../src/index.ts';
 
 import {
@@ -17,15 +23,25 @@ import {
   BACKEND_REPLAY_SAFE_HASH,
   BACKEND_SECP_PAYLOAD,
   DIGEST,
+  EXTERNAL_WALLET,
   NOW,
   RECIPIENT,
   SANDBOX,
   SMART_WALLET,
+  SUB_WALLET,
+  USER_OP_HASH,
+  VECTORS,
   approval,
+  debit,
   debitPayout,
   intentPayout,
+  moveSwap,
   payload,
+  signed,
+  subAccount,
   verifier,
+  walletPayout,
+  walletTransfer,
 } from './fixtures.ts';
 
 const DEBIT: CoSignExpectation = { debit: { token: 'USDC', amount: '5', address: RECIPIENT } };
@@ -86,7 +102,7 @@ describe('AuthorizationPayload', () => {
 describe('IntentVerifier.coSign — debit', () => {
   it('accepts a debit that matches the intended payment', () => {
     const decoded = verifier().coSign(debitPayout(), DEBIT, 120_000);
-    assert.equal(decoded.request.body.params.hash, `0x${'ab'.repeat(32)}`);
+    assert.equal(decoded.request.body.params.hash, USER_OP_HASH);
   });
 
   const changes: [string, Partial<Debit>][] = [
@@ -124,6 +140,140 @@ describe('IntentVerifier.coSign — debit', () => {
   });
 });
 
+describe('UserOperation', () => {
+  const cases = [VECTORS.main, VECTORS.sub, VECTORS.mixed, VECTORS.coOwner];
+
+  it('hashes an operation to the hash the backend computes for it', () => {
+    for (const vector of cases) assert.equal(UserOperation.hash(vector.operation as DebitOperation, VECTORS.chainId), vector.hash);
+    assert.notEqual(UserOperation.hash(VECTORS.main.operation as DebitOperation, 8453), VECTORS.main.hash);
+  });
+
+  it('decodes and encodes executeBatch as the backend does', () => {
+    for (const vector of cases) {
+      const callData = Buffer.from(vector.operation.callData.slice(2), 'hex');
+      const calls = UserOperation.calls(callData);
+      assert.deepEqual(
+        calls.map((call) => ({ target: call.target, value: String(call.value), data: `0x${call.data.toString('hex')}` })),
+        vector.calls.map((call) => ({ ...call, target: call.target.toLowerCase() })),
+      );
+      assert.ok(UserOperation.batch(calls).equals(callData));
+    }
+  });
+
+  it('reads the one transfer of a funding operation', () => {
+    const [call] = UserOperation.calls(Buffer.from(VECTORS.main.operation.callData.slice(2), 'hex'));
+    assert.deepEqual(UserOperation.transfer(call!), { token: VECTORS.token.toLowerCase(), to: VECTORS.recipient, amount: BigInt(VECTORS.amountAtomic) });
+  });
+
+  it('refuses callData that is not one canonical executeBatch', () => {
+    const callData = Buffer.from(VECTORS.main.operation.callData.slice(2), 'hex');
+    const patched = (offset: number, byte: number) => {
+      const copy = Buffer.from(callData);
+      copy[offset] = byte;
+      return copy;
+    };
+    refuses('operation_mismatch', () => UserOperation.calls(patched(0, 0xb6)));
+    refuses('operation_mismatch', () => UserOperation.calls(patched(4 + 31, 0x40)));
+    refuses('operation_mismatch', () => UserOperation.calls(patched(4 + 63, 0x02)));
+    refuses('operation_mismatch', () => UserOperation.calls(patched(4 + 96, 0x01)));
+    refuses('operation_mismatch', () => UserOperation.calls(patched(callData.length - 1, 0x01)));
+    refuses('operation_mismatch', () => UserOperation.calls(Buffer.concat([callData, Buffer.alloc(32)])));
+    refuses('operation_mismatch', () => UserOperation.calls(callData.subarray(0, callData.length - 32)));
+  });
+});
+
+describe('IntentVerifier.coSign — the operation a debit signs', () => {
+  const USDC = TOKENS.USDC!.addresses[SANDBOX.chainId]!;
+  const EURC = TOKENS.EURC!.addresses[SANDBOX.chainId]!;
+  const OTHER = '0x2222222222222222222222222222222222222222';
+  const transfer = UserOperation.transferCall({ token: USDC, to: RECIPIENT, amount: 5_000_000n });
+  const approve = Buffer.concat([Abi.selector('approve(address,uint256)'), Abi.address(OTHER), Abi.uint(Abi.MAX_UINT)]);
+  const check = (described: Debit, expected: CoSignExpectation = DEBIT) => verifier().coSign(debitPayout(signed(described)), expected, 120_000);
+  const field = (described: Debit, expected: CoSignExpectation = DEBIT) => {
+    const error = refusal(() => check(described, expected));
+    assert.equal(error.code, 'operation_mismatch');
+    return error.details.field;
+  };
+
+  it('accepts operations the backend built, from the main wallet and from a sub account it deploys', () => {
+    const main = { ...debit(), operation: VECTORS.main.operation as DebitOperation };
+    const sub = { ...debit({ from: SUB_WALLET }), operation: VECTORS.sub.operation as DebitOperation };
+    verifier().coSign(
+      debitPayout({ debit: main, approval: approval({ hash: VECTORS.main.hash }) }),
+      { debit: { ...DEBIT.debit!, from: SMART_WALLET } },
+      120_000,
+    );
+    verifier().coSign(debitPayout({ debit: sub, approval: approval({ hash: VECTORS.sub.hash }) }), { debit: { ...DEBIT.debit!, from: SUB_WALLET } }, 120_000);
+  });
+
+  it('refuses a debit without its operation', () => {
+    const bare = debitPayout({ debit: { ...debit(), operation: undefined as never } });
+    const error = refusal(() => verifier().coSign(bare, DEBIT, 120_000));
+    assert.deepEqual([error.code, error.details.field], ['operation_mismatch', 'operation']);
+  });
+
+  it('refuses an approval that signs another hash than the operation', () => {
+    const payout = debitPayout({ approval: approval({ hash: `0x${'ab'.repeat(32)}` }) });
+    assert.equal(refusal(() => verifier().coSign(payout, DEBIT, 120_000)).details.field, 'hash');
+    const renonced = debitPayout({ debit: { ...debit(), operation: { ...debit().operation, nonce: '0x1' } } });
+    assert.equal(refusal(() => verifier().coSign(renonced, DEBIT, 120_000)).details.field, 'hash');
+  });
+
+  it('refuses an operation hashed for another chain or another entry point', () => {
+    const mainnet = debitPayout({ approval: approval({ hash: UserOperation.hash(debit().operation, 8453) }) });
+    assert.equal(refusal(() => verifier().coSign(mainnet, DEBIT, 120_000)).details.field, 'hash');
+    assert.equal(field(debit({ operation: { entryPoint: '0x0000000071727De22E5E9d8BAf0edAc6f37da032' } })), 'entryPoint');
+  });
+
+  it('refuses an operation whose transfer differs from the described debit', () => {
+    const calls = (token: Hex, to: Hex, amount: bigint) => ({ calls: [UserOperation.transferCall({ token, to, amount })] });
+    assert.equal(field(debit(calls(USDC, RECIPIENT, 50_000_000n))), 'amount');
+    assert.equal(field(debit(calls(USDC, OTHER, 5_000_000n))), 'recipient');
+    assert.equal(field(debit(calls(EURC, RECIPIENT, 5_000_000n))), 'token');
+  });
+
+  it('refuses an operation that does anything besides the one transfer', () => {
+    assert.equal(field(debit({ calls: [transfer, { target: USDC, value: 0n, data: approve }] })), 'calls');
+    assert.equal(field(debit({ calls: [transfer, transfer] })), 'calls');
+    assert.equal(field(debit({ calls: [] })), 'calls');
+    assert.equal(field(debit({ calls: [{ target: USDC, value: 0n, data: approve }] })), 'call');
+    assert.equal(field(debit({ calls: [{ ...transfer, data: Buffer.concat([transfer.data, Buffer.alloc(32)]) }] })), 'call');
+    assert.equal(field(debit({ calls: [{ ...transfer, value: 1n }] })), 'value');
+  });
+
+  it('refuses an operation sent by another wallet than the one asked to pay', () => {
+    const fromMain = { debit: { ...DEBIT.debit!, from: SMART_WALLET } };
+    const fromSub = { debit: { ...DEBIT.debit!, from: SUB_WALLET } };
+    check(debit({ from: SUB_WALLET }), fromSub);
+    assert.equal(refusal(() => check(debit(), fromSub)).details.field, 'sourceAddress');
+    assert.equal(refusal(() => check(debit({ from: SUB_WALLET }), fromMain)).details.field, 'sourceAddress');
+    assert.equal(field({ ...debit(), sourceAddress: SUB_WALLET }, fromSub), 'sender');
+    assert.equal(field({ ...debit({ from: SUB_WALLET }), sourceAddress: SMART_WALLET }, fromMain), 'sender');
+  });
+
+  it('refuses an operation that reaches the wallet through another one', () => {
+    const wrapped = { ...debit(), operation: VECTORS.coOwner.operation as DebitOperation };
+    const payout = debitPayout({ debit: wrapped, approval: approval({ hash: VECTORS.coOwner.hash }) });
+    assert.equal(refusal(() => verifier().coSign(payout, DEBIT, 120_000)).details.field, 'sender');
+    const inner = { ...wrapped, sourceAddress: wrapped.operation.sender };
+    assert.equal(refusal(() => verifier().coSign(debitPayout({ debit: inner, approval: payout.approval }), DEBIT, 120_000)).details.field, 'token');
+  });
+
+  it('refuses a deployment through anything but the known factory, and never trusts it for the sender', () => {
+    const initCode = VECTORS.sub.operation.initCode as Hex;
+    check(debit({ from: SUB_WALLET, operation: { initCode } }), { debit: { ...DEBIT.debit!, from: SUB_WALLET } });
+    assert.equal(field(debit({ operation: { initCode: `0x${'99'.repeat(20)}${initCode.slice(42)}` } })), 'initCode');
+    assert.equal(field(debit({ operation: { initCode: `${initCode.slice(0, 42)}deadbeef` as Hex } })), 'initCode');
+    assert.equal(refusal(() => check(debit({ operation: { initCode } }), { debit: { ...DEBIT.debit!, from: SUB_WALLET } })).details.field, 'sourceAddress');
+  });
+
+  it('refuses malformed operation fields', () => {
+    assert.equal(field(debit({ operation: { nonce: '12' as Hex } })), 'nonce');
+    assert.equal(field(debit({ operation: { callData: '0x123' } })), 'callData');
+    assert.equal(field(debit({ operation: { sender: '0x12' } })), 'sender');
+  });
+});
+
 describe('IntentVerifier.coSign — intent', () => {
   it('matches the backend replay-safe wrap', () => {
     assert.equal(IntentVerifier.replaySafeHash(SMART_WALLET, 84532, DIGEST), BACKEND_REPLAY_SAFE_HASH);
@@ -147,6 +297,101 @@ describe('IntentVerifier.coSign — intent', () => {
     refuses('intent_mismatch', () => verifier().coSign(intentPayout(), { intent: { smartWallet: '0x9999999999999999999999999999999999999999' } }, 120_000));
     const mainnet = intentPayout({ approval: approval({ hash: IntentVerifier.replaySafeHash(SMART_WALLET, 8453, DIGEST) }) });
     refuses('intent_mismatch', () => verifier().coSign(mainnet, intent, 120_000));
+  });
+});
+
+describe('IntentVerifier.walletTransfer', () => {
+  const WALLET: CoSignExpectation = { transfer: { from: EXTERNAL_WALLET, amount: '5' } };
+
+  it('accepts the transfer the source account was asked to send', () => {
+    const transfer = verifier().walletTransfer(walletPayout(), { ...WALLET, quote: { fromAmount: '5' } });
+    assert.equal(transfer.amountAtomic, '5000000');
+    assert.equal(
+      verifier().walletTransfer(walletPayout(), { transfer: { from: EXTERNAL_WALLET.toLowerCase() as typeof EXTERNAL_WALLET } }).toAddress,
+      transfer.toAddress,
+    );
+  });
+
+  const changes: [string, Partial<WalletTransfer>][] = [
+    ['chainId', { chainId: 8453 }],
+    ['token', { token: 'EURC' }],
+    ['tokenAddress', { tokenAddress: '0x4444444444444444444444444444444444444444' }],
+    ['fromAddress', { fromAddress: '0x2222222222222222222222222222222222222222' }],
+    ['toAddress', { toAddress: EXTERNAL_WALLET }],
+    ['toAddress', { toAddress: walletTransfer().tokenAddress }],
+    ['amount', { amount: '50.00', amountAtomic: '50000000' }],
+    ['amountAtomic', { amountAtomic: '5000001' }],
+    ['amount', { amount: '0', amountAtomic: '0' }],
+    ['expiresAt', { expiresAt: new Date(NOW - 1).toISOString() }],
+    ['expiresAt', { expiresAt: 'soon' }],
+  ];
+  for (const [field, change] of changes) {
+    it(`refuses a transfer whose ${field} is ${JSON.stringify(Object.values(change)[0])}`, () => {
+      const error = refusal(() => verifier().walletTransfer(walletPayout({ transfer: walletTransfer(change) }), WALLET));
+      assert.equal(error.code, 'transfer_mismatch');
+      assert.equal(error.details.field, field);
+    });
+  }
+
+  it('refuses a wallet-funded payout that was not expected, or one without its transfer', () => {
+    refuses('authorization_kind', () => verifier().walletTransfer(walletPayout(), DEBIT));
+    refuses('authorization_kind', () => verifier().walletTransfer(walletPayout(), { ...WALLET, allow: ['debit'] }));
+    refuses('authorization_kind', () => verifier().walletTransfer(debitPayout(), WALLET));
+    refuses('authorization_kind', () => verifier().walletTransfer(walletPayout({ approval: approval() }), WALLET));
+    refuses('transfer_mismatch', () => verifier().walletTransfer(walletPayout({ transfer: null }), WALLET));
+    refuses('quote_mismatch', () => verifier().walletTransfer(walletPayout(), { ...WALLET, quote: { fromAmount: '6' } }));
+  });
+
+  it('never lets a wallet answer through the signed path', () => {
+    refuses('payload_unreadable', () => verifier().coSign(walletPayout(), DEBIT, 120_000));
+    refuses('authorization_kind', () => verifier().coSign(walletPayout({ approval: approval() }), DEBIT, 120_000));
+    refuses('authorization_kind', () => verifier().coSign(walletPayout({ approval: approval() }), { ...WALLET, allow: ['wallet'] }, 120_000));
+  });
+});
+
+describe('IntentVerifier.subAccount', () => {
+  it('accepts the sub account that was asked for', () => {
+    assert.deepEqual(verifier().subAccount(subAccount(), 'acc_sub1'), subAccount());
+  });
+
+  const changes: [string, Parameters<typeof subAccount>[0]][] = [
+    ['accountId', { accountId: 'acc_other' }],
+    ['kind', { kind: 'external' }],
+    ['chain', { chain: 'arb' }],
+    ['address', { address: 'not-an-address' }],
+  ];
+  for (const [field, change] of changes) {
+    it(`refuses an account whose ${field} is ${JSON.stringify(Object.values(change!)[0])}`, () => {
+      const error = refusal(() => verifier().subAccount(subAccount(change), 'acc_sub1'));
+      assert.equal(error.code, 'account_mismatch');
+      assert.equal(error.details.field, field);
+    });
+  }
+
+  it('refuses a read that answered nothing', () => {
+    refuses('account_mismatch', () => verifier().subAccount(null, 'acc_sub1'));
+  });
+});
+
+describe('IntentVerifier.move', () => {
+  const asked = { sourceAccount: 'acc_sub1', destinationAccount: 'USDC' };
+
+  it('accepts a move that names both accounts, one for one and without a fee', () => {
+    assert.deepEqual(verifier().move(moveSwap(), asked), moveSwap());
+  });
+
+  it('refuses a move booked on another source or destination', () => {
+    assert.equal(refusal(() => verifier().move(moveSwap({ sourceAccount: 'USDC' }), asked)).details.field, 'sourceAccount');
+    assert.equal(refusal(() => verifier().move(moveSwap({ sourceAccount: 'acc_sub2' }), asked)).details.field, 'sourceAccount');
+    assert.equal(refusal(() => verifier().move(moveSwap({ destinationAccount: 'acc_sub2' }), asked)).details.field, 'destinationAccount');
+  });
+
+  it('refuses a move that converts, shrinks or charges', () => {
+    const quote = moveSwap().quote;
+    const field = (change: Partial<typeof quote>) => refusal(() => verifier().move(moveSwap({ quote: { ...quote, ...change } }), asked)).details.field;
+    assert.equal(field({ toCurrency: 'EURC' }), 'quote.toCurrency');
+    assert.equal(field({ toAmount: '4.99' }), 'quote.toAmount');
+    assert.equal(field({ feeAmount: '0.01' }), 'quote.feeAmount');
   });
 });
 

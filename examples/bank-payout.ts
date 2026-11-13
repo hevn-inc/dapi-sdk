@@ -30,7 +30,7 @@ const contact = await client.contacts.create<{ id: string }>({
 });
 
 // What paying this contact would cost, and anything that would refuse it.
-const capabilities = await client.get<Capabilities>(`/contacts/${contact.id}/capabilities`, { amount });
+const capabilities = await client.contacts.capabilities<Capabilities>(contact.id, { amount });
 for (const option of capabilities.options) {
   console.log(
     'option',

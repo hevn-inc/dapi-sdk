@@ -1,9 +1,12 @@
 export type Hex = `0x${string}`;
 export type MoneyAmount = string;
 export type ClientId = `cl_${string}`;
-export type AccountKey = 'USDC' | 'EURC' | 'USDC_ARB' | 'FDIC_USD' | (string & {});
+export type AccountId = `acc_${string}`;
+export type AccountKey = 'USDC' | 'EURC' | 'RD' | 'USDC_ARB' | 'FDIC_USD' | 'FDIC_EUR' | (string & {});
+export type AccountChain = 'base' | 'arb' | 'eth' | 'op' | 'pol' | 'sol';
+export type RailProduct = 'us' | 'swift' | 'eu' | 'uae' | 'uk' | 'br' | 'mx' | 'co' | 'ar' | 'au' | 'ng' | 'ca' | 'dk' | 'no' | (string & {});
 
-export type AuthorizationKind = 'debit' | 'intent' | 'client';
+export type AuthorizationKind = 'debit' | 'intent' | 'client' | 'wallet';
 export type SettlementMode = 'message_signature' | 'order_signature';
 
 export interface Approval {
@@ -12,17 +15,45 @@ export interface Approval {
   expiresAt: string;
 }
 
+export interface DebitOperation {
+  sender: Hex;
+  nonce: Hex;
+  initCode: Hex;
+  callData: Hex;
+  callGasLimit: Hex;
+  verificationGasLimit: Hex;
+  preVerificationGas: Hex;
+  maxFeePerGas: Hex;
+  maxPriorityFeePerGas: Hex;
+  paymasterAndData: Hex;
+  entryPoint: Hex;
+}
+
 export interface Debit {
   address: Hex;
+  sourceAddress: Hex;
   amount: MoneyAmount;
   amountAtomic: string;
   token: string;
   chainId: number;
+  operation: DebitOperation;
 }
 
 export interface Intent {
   digest: Hex;
   settles: SettlementMode | (string & {});
+}
+
+export interface WalletTransfer {
+  chain: 'base';
+  chainId: number;
+  token: string;
+  tokenAddress: Hex;
+  fromAddress: Hex;
+  toAddress: Hex;
+  amount: MoneyAmount;
+  amountAtomic: string;
+  expiresAt: string;
 }
 
 export interface SecpSignRpc {
@@ -86,6 +117,7 @@ export interface CoSignable {
   approval: Approval | null;
   debit: Debit | null;
   intent: Intent | null;
+  transfer?: WalletTransfer | null;
   quote: Quote | null;
 }
 
@@ -105,7 +137,7 @@ export interface PayoutCreateInput {
   purpose?: string;
   documentIds?: string[];
   bankId?: string;
-  sourceAccount?: AccountKey;
+  sourceAccount?: AccountKey | AccountId;
 }
 
 export interface Payout extends CoSignable {
@@ -116,8 +148,32 @@ export interface Payout extends CoSignable {
   contact: PayoutContact | null;
 }
 
+export interface PayoutRead {
+  id: string;
+  kind: 'fiat' | 'onchain';
+  status: PayoutStatus;
+  quote?: PayoutQuote | null;
+  transactionHash?: string | null;
+  transactionId?: string | null;
+  contact?: PayoutContact | null;
+  paymentReference?: string | null;
+  createdAt: string;
+  settledAt?: string | null;
+  attention?: { kind: 'rfi' | (string & {}); url: string } | null;
+  failure?: { code: string } | null;
+}
+
+export interface PayoutPreview {
+  toAmount: MoneyAmount;
+  toCurrency: string;
+  minAmount: MoneyAmount;
+  feeAmount?: MoneyAmount | null;
+  fixedFee?: MoneyAmount | null;
+}
+
 export interface Receipt {
   id: string;
+  kind?: 'fiat' | 'onchain';
   status: PayoutStatus | SwapStatus;
   transactionHash?: string | null;
   transactionId?: string | null;
@@ -126,8 +182,8 @@ export interface Receipt {
 }
 
 export interface SwapCreateInput {
-  sourceAccount: AccountKey;
-  destinationAccount: AccountKey;
+  sourceAccount: AccountKey | AccountId;
+  destinationAccount: AccountKey | AccountId;
   amount?: MoneyAmount;
   amountTo?: MoneyAmount;
 }
@@ -135,10 +191,226 @@ export interface SwapCreateInput {
 export interface Swap extends CoSignable {
   status: SwapStatus;
   idempotencyKey: string;
-  sourceAccount: AccountKey;
-  destinationAccount: AccountKey;
+  sourceAccount: AccountKey | AccountId;
+  destinationAccount: AccountKey | AccountId;
   quote: SwapQuote;
   approval: Approval;
+}
+
+export interface SwapPreview {
+  sourceAccount: AccountKey | AccountId;
+  destinationAccount: AccountKey | AccountId;
+  quote: SwapQuote;
+}
+
+export interface SwapRead {
+  id: string;
+  status: SwapStatus;
+  sourceAccount?: AccountKey | AccountId | null;
+  destinationAccount?: AccountKey | AccountId | null;
+  quote?: SwapQuote | null;
+  transactionHash?: string | null;
+  transactionId?: string | null;
+  createdAt: string;
+  settledAt?: string | null;
+  failure?: { code: string } | null;
+}
+
+export type AccountKind = 'external' | 'sub';
+export type SubAccountAsset = 'USDC' | 'RD';
+
+export interface ExternalAccountCreateInput {
+  kind?: 'external';
+  chain: AccountChain;
+  address: string;
+  label?: string;
+}
+
+export interface SubAccountCreateInput {
+  kind: 'sub';
+  label?: string;
+  asset?: SubAccountAsset;
+}
+
+export type ClientAccountCreateInput = ExternalAccountCreateInput | SubAccountCreateInput;
+
+export interface ClientAccount {
+  accountId: AccountId;
+  kind: AccountKind;
+  asset: SubAccountAsset;
+  chain: AccountChain;
+  address: string;
+  label?: string | null;
+  balance: MoneyAmount;
+  syncedAt?: string | null;
+  createdAt: string;
+}
+
+export type ExternalAccount = ClientAccount & { kind: 'external' };
+export type SubAccount = ClientAccount & { kind: 'sub'; chain: 'base'; address: Hex };
+
+export interface RailBlocker {
+  code: string;
+  field: string;
+  message: string;
+  url?: string | null;
+}
+
+export interface RailRequisites {
+  fields: Record<string, unknown>;
+  holder: Record<string, unknown>;
+  bankName?: string | null;
+  paymentReference?: string | null;
+  state: string;
+}
+
+export interface Rail {
+  product: RailProduct;
+  rail: string;
+  currency: string;
+  railCurrency: string;
+  method: string;
+  opened: boolean;
+  status?: 'preparing' | 'active' | 'suspended' | 'closed' | null;
+  feeBps: number;
+  supportedAccounts: AccountKey[];
+  destinationAccount?: AccountKey | null;
+  minimumDeposit?: MoneyAmount | null;
+  id?: string | null;
+  accountId?: AccountId | null;
+  requisites?: RailRequisites | null;
+  blockers: RailBlocker[];
+}
+
+export interface RailList {
+  rails: Rail[];
+}
+
+export interface RailOpenInput {
+  product: RailProduct;
+  accountId?: AccountId | (string & {});
+}
+
+export interface RailRate {
+  currency: string;
+  rate?: MoneyAmount | null;
+  fixedFee?: MoneyAmount | null;
+  fixedFeeCurrency?: string | null;
+}
+
+export interface PayinCreateInput {
+  amount?: MoneyAmount;
+  amountTo?: MoneyAmount;
+  currency: string;
+  rail?: string;
+  originChainId?: string;
+  destinationAccount?: AccountKey | AccountId;
+  refundAddress?: string;
+}
+
+export interface PayinQuote {
+  amount: MoneyAmount;
+  currency: string;
+  settlementAmount: MoneyAmount;
+  destinationAccount?: AccountKey | null;
+  feeAmount?: MoneyAmount | null;
+  feeCurrency?: string | null;
+  rate?: MoneyAmount | null;
+}
+
+export interface Payin {
+  id: string;
+  status: string;
+  rail?: string | null;
+  quote: PayinQuote;
+  paymentReference?: string | null;
+  originChainId?: string | null;
+  destinationChainId?: string | null;
+  accountId?: AccountId | null;
+  expiresAt?: string | null;
+  createdAt: string;
+}
+
+export interface PayinInstructions {
+  payinId: string;
+  kind: string;
+  amount: MoneyAmount;
+  currency: string;
+  paymentReference?: string | null;
+  singleUse: boolean;
+  expiresAt?: string | null;
+  requisites?: RailRequisites | null;
+  qrPayload?: string | null;
+  url?: string | null;
+  address?: string | null;
+  memo?: string | null;
+  chainId?: string | null;
+}
+
+export interface TransactionSide {
+  amount: MoneyAmount;
+  currency: string;
+  usdRate?: MoneyAmount | null;
+}
+
+export interface Transaction {
+  id?: string | null;
+  type: string;
+  status: string;
+  isIncome: boolean;
+  from?: TransactionSide | null;
+  to?: TransactionSide | null;
+  fee?: TransactionSide | null;
+  account?: AccountKey | null;
+  counterparty?: string | null;
+  paymentReference?: string | null;
+  remitter?: string | null;
+  txHash?: string | null;
+  tag?: string | null;
+  hasAttachments: boolean;
+  accountId?: AccountId | null;
+  createdAt: string;
+}
+
+export interface TransactionDetail extends Transaction {
+  description?: string | null;
+  explorerUrl?: string | null;
+  traceNumber?: string | null;
+  attachmentIds: string[];
+}
+
+export interface ClientBalance {
+  clientId: ClientId;
+  baseSmartWallet?: Hex | null;
+  accounts: { account: AccountKey; balance: MoneyAmount; usdValue: MoneyAmount; accountId?: AccountId | null }[];
+  totalUsd: MoneyAmount;
+}
+
+export interface ChainToken {
+  symbol: string;
+  decimals: number;
+  address?: string | null;
+  native: boolean;
+  account?: AccountKey | null;
+}
+
+export interface Chain {
+  chain: string;
+  name: string;
+  chainId?: number | null;
+  settlement: boolean;
+  tokens: ChainToken[];
+}
+
+export interface ChainList {
+  chains: Chain[];
+}
+
+export interface Rate {
+  fromCurrency: string;
+  toCurrency: string;
+  rate: MoneyAmount;
+  indicative: boolean;
 }
 
 export type EscrowVerb = 'authorize' | 'charge' | 'capture' | 'void' | 'refund';
@@ -181,6 +453,9 @@ export interface EscrowDeal {
   availableActions: EscrowAction[];
   sender: { clientId: ClientId };
   receiver: { clientId: ClientId };
+  onchainEscrowUrl?: string;
+  description?: string | null;
+  completionConditions?: string | null;
   token: string;
   maxAmount: MoneyAmount;
   authorizedAmount: MoneyAmount;
@@ -220,15 +495,27 @@ export interface Client {
   email?: string | null;
   phone?: string | null;
   kybStatus?: string;
+  kybApplicationId?: string | null;
+  verifiedAt?: string | null;
+  createdAt?: string;
   baseSmartWallet?: Hex | null;
+  failure?: { code: string; message: string; retriable: boolean } | null;
+  pollUrl?: string | null;
   [field: string]: unknown;
 }
 
-export type ConnectAction = 'link' | 'sign';
+export interface ClientCreateInput {
+  name: string;
+  email: string;
+  phone?: string;
+}
+
+export type ConnectAction = 'link' | 'sign' | 'verify';
 
 export interface ConnectSessionCreateInput {
   action: ConnectAction;
   payoutId?: string;
+  clientId?: ClientId | string;
   redirectUri: string;
 }
 
@@ -248,6 +535,7 @@ export interface ExpectedDebit {
   token: string;
   amount: MoneyAmount;
   address?: Hex;
+  from?: Hex;
 }
 
 export interface ExpectedQuote {
@@ -265,9 +553,16 @@ export interface ExpectedIntent {
   settles?: SettlementMode;
 }
 
+export interface ExpectedTransfer {
+  from: Hex;
+  token?: string;
+  amount?: MoneyAmount;
+}
+
 export interface CoSignExpectation {
   debit?: ExpectedDebit;
   intent?: ExpectedIntent;
+  transfer?: ExpectedTransfer;
   quote?: ExpectedQuote;
   allow?: AuthorizationKind[];
 }

@@ -4,7 +4,14 @@ import { HexCheck } from './encoding.ts';
 import { APPROVAL_WINDOW_MS, ENVIRONMENTS, resolveEnvironment, type Environment, type EnvironmentName } from './environment.ts';
 import { Http, HevnApiError, pollUntil, saveTo, Session, sleep, type Fetch, type PollOptions, type Query, type RequestOptions } from './http.ts';
 import type {
+  AccountId,
+  AccountKey,
+  ChainList,
   Client,
+  ClientAccount,
+  ClientAccountCreateInput,
+  ClientBalance,
+  ClientCreateInput,
   ClientId,
   CoSignable,
   ConnectSession,
@@ -18,12 +25,28 @@ import type {
   Hex as HexString,
   MoneyAmount,
   Page,
+  Payin,
+  PayinCreateInput,
+  PayinInstructions,
   Payout,
   PayoutCreateInput,
+  PayoutPreview,
+  PayoutRead,
+  Rail,
+  RailList,
+  RailOpenInput,
+  RailRate,
+  Rate,
   Receipt,
+  SubAccount,
   Swap,
   SwapCreateInput,
+  SwapPreview,
+  SwapRead,
   Tokens,
+  Transaction,
+  TransactionDetail,
+  WalletTransfer,
 } from './intents.ts';
 import type { DeveloperKey } from './key.ts';
 import { IntentRefused } from './payload.ts';
@@ -49,6 +72,7 @@ export interface FlowOptions {
 export interface Settlement<Prepared> {
   prepared: Prepared;
   receipt: Receipt;
+  transfer?: WalletTransfer;
 }
 
 export class ReopenRequired extends Error {
@@ -58,6 +82,10 @@ export class ReopenRequired extends Error {
 export class Hevn {
   static readonly CONFIRM_AGAIN = new Set(['funding_in_progress', 'bundler_rejected', 'bundler_unavailable']);
   static readonly REOPEN = new Set(['funding_attempt_expired']);
+
+  static isAccountId(account: unknown): account is AccountId {
+    return typeof account === 'string' && account.startsWith('acc_');
+  }
 
   readonly clientId: ClientId | null;
   readonly http: Http;
@@ -69,12 +97,14 @@ export class Hevn {
   readonly swaps: Swaps;
   readonly escrow: Escrow;
   readonly clients: Clients;
+  readonly accounts: Accounts;
   readonly connect: Connect;
   readonly contacts: Contacts;
   readonly banks: Banks;
   readonly payins: Payins;
   readonly transactions: Transactions;
   readonly documents: Documents;
+  readonly catalog: Catalog;
   readonly sandbox: Sandbox;
 
   constructor(parts: { http: Http; session: Session; key: DeveloperKey; verifier: IntentVerifier }, clientId: ClientId | null = null) {
@@ -87,12 +117,14 @@ export class Hevn {
     this.swaps = new Swaps(this);
     this.escrow = new Escrow(this);
     this.clients = new Clients(this);
+    this.accounts = new Accounts(this);
     this.connect = new Connect(this);
     this.contacts = new Contacts(this);
     this.banks = new Banks(this);
     this.payins = new Payins(this);
     this.transactions = new Transactions(this);
     this.documents = new Documents(this);
+    this.catalog = new Catalog(this);
     this.sandbox = new Sandbox(this);
   }
 
@@ -147,12 +179,12 @@ export class Hevn {
     return this.call<T>('PUT', path, { ...options, body });
   }
 
-  patch<T>(path: string, body: unknown): Promise<T> {
-    return this.call<T>('PATCH', path, { body });
+  patch<T>(path: string, body: unknown, options: Omit<RequestOptions, 'body'> = {}): Promise<T> {
+    return this.call<T>('PATCH', path, { ...options, body });
   }
 
-  delete<T>(path: string): Promise<T> {
-    return this.call<T>('DELETE', path);
+  delete<T>(path: string, options: Omit<RequestOptions, 'body'> = {}): Promise<T> {
+    return this.call<T>('DELETE', path, options);
   }
 
   async call<T>(method: string, path: string, options: RequestOptions = {}): Promise<T> {
@@ -172,6 +204,10 @@ export class Hevn {
       throw new IntentRefused('intent_mismatch', `Client ${client.id} has no Base smart wallet yet.`);
     }
     return client.baseSmartWallet;
+  }
+
+  async walletOf(account: AccountKey | AccountId): Promise<HexString> {
+    return Hevn.isAccountId(account) ? (await this.accounts.sub(account)).address : this.smartWallet();
   }
 
   async expectation(expect: FlowExpectation): Promise<CoSignExpectation> {
@@ -212,11 +248,20 @@ export class Hevn {
     expect: FlowExpectation,
     windowMs: number,
     options: FlowOptions,
+    source?: AccountKey | AccountId,
   ): Promise<Settlement<Prepared>> {
     const idempotencyKey = options.idempotencyKey ?? randomUUID();
-    const expected = await this.expectation(expect);
+    let expected = await this.expectation(expect);
     for (let attempt = 0; ; attempt += 1) {
       const prepared = await open(idempotencyKey);
+      if (prepared.authorization === 'debit' && expected.debit && expected.debit.from === undefined) {
+        const from = Hevn.isAccountId(source) ? await this.walletOf(source) : (expected.intent?.smartWallet ?? (await this.smartWallet()));
+        expected = { ...expected, debit: { ...expected.debit, from } };
+      }
+      if (prepared.authorization === 'wallet' && (prepared as { status?: string }).status === 'awaitingSignature') {
+        const transfer = this.verifier.walletTransfer(prepared, expected);
+        return { prepared, receipt: { id: prepared.id, status: 'awaitingSignature' }, transfer };
+      }
       if (prepared.authorization === 'client' || (prepared.approval == null && (prepared as { status?: string }).status !== 'awaitingSignature')) {
         return { prepared, receipt: { id: prepared.id, status: (prepared as unknown as Receipt).status } };
       }
@@ -249,6 +294,10 @@ export class Clients {
     this.hevn = hevn;
   }
 
+  create<T = Client>(input: ClientCreateInput, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.hevn.post<T>('/clients', input, options);
+  }
+
   list<T = Client>(query?: Query): Promise<Page<T>> {
     return this.hevn.get<Page<T>>('/clients', query);
   }
@@ -265,7 +314,7 @@ export class Clients {
     return this.hevn.patch<T>('/client', body);
   }
 
-  balance<T = unknown>(): Promise<T> {
+  balance<T = ClientBalance>(): Promise<T> {
     return this.hevn.get<T>('/client/balance');
   }
 
@@ -277,8 +326,36 @@ export class Clients {
     return this.hevn.put<T>('/client/kyb', body, options);
   }
 
-  completeKyb<T = unknown>(): Promise<T> {
-    return this.hevn.post<T>('/client/kyb/complete');
+  completeKyb<T = unknown>(options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.hevn.post<T>('/client/kyb/complete', {}, options);
+  }
+}
+
+export class Accounts {
+  readonly hevn: Hevn;
+
+  constructor(hevn: Hevn) {
+    this.hevn = hevn;
+  }
+
+  list<T = ClientAccount>(query?: Query): Promise<Page<T>> {
+    return this.hevn.get<Page<T>>('/client/accounts', query);
+  }
+
+  create<T = ClientAccount>(input: ClientAccountCreateInput, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.hevn.post<T>('/client/accounts', input, options);
+  }
+
+  get<T = ClientAccount>(accountId: string): Promise<T> {
+    return this.hevn.get<T>(`/client/accounts/${encodeURIComponent(accountId)}`);
+  }
+
+  async sub(accountId: string): Promise<SubAccount> {
+    return this.hevn.verifier.subAccount(await this.get(accountId), accountId);
+  }
+
+  archive<T = ClientAccount>(accountId: string, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.hevn.delete<T>(`/client/accounts/${encodeURIComponent(accountId)}`, options);
   }
 }
 
@@ -315,11 +392,11 @@ export class Payouts {
     return this.hevn.post<Payout>('/payouts', { ...input, publicKey: this.hevn.key.publicKey }, options);
   }
 
-  preview<T = unknown>(rail: string, amount: MoneyAmount): Promise<T> {
+  preview<T = PayoutPreview>(rail: string, amount: MoneyAmount): Promise<T> {
     return this.hevn.post<T>('/payouts/preview', { rail, amount });
   }
 
-  get<T = Payout>(payoutId: string): Promise<T> {
+  get<T = PayoutRead>(payoutId: string): Promise<T> {
     return this.hevn.get<T>(`/payouts/${encodeURIComponent(payoutId)}`);
   }
 
@@ -331,13 +408,19 @@ export class Payouts {
     return this.hevn.verifier.coSign(payout, expect, APPROVAL_WINDOW_MS.payout);
   }
 
+  verifyTransfer(payout: Payout, expect: CoSignExpectation): WalletTransfer {
+    return this.hevn.verifier.walletTransfer(payout, expect);
+  }
+
   send(input: PayoutCreateInput, expect: FlowExpectation, options: FlowOptions = {}): Promise<Settlement<Payout>> {
+    const bound = Hevn.isAccountId(input.sourceAccount);
     return this.hevn.coSign(
       (idempotencyKey) => this.create(input, { idempotencyKey }),
       (payout) => `/payouts/${encodeURIComponent(payout.id)}/confirm`,
-      expect,
+      bound ? { ...expect, intent: undefined, allow: expect.allow?.filter((kind) => kind !== 'intent') } : expect,
       APPROVAL_WINDOW_MS.payout,
       options,
+      input.sourceAccount,
     );
   }
 }
@@ -349,7 +432,7 @@ export class Swaps {
     this.hevn = hevn;
   }
 
-  preview<T = unknown>(input: SwapCreateInput): Promise<T> {
+  preview<T = SwapPreview>(input: SwapCreateInput): Promise<T> {
     return this.hevn.post<T>('/swaps/preview', input);
   }
 
@@ -357,7 +440,7 @@ export class Swaps {
     return this.hevn.post<Swap>('/swaps', { ...input, publicKey: this.hevn.key.publicKey }, options);
   }
 
-  get<T = Swap>(swapId: string): Promise<T> {
+  get<T = SwapRead>(swapId: string): Promise<T> {
     return this.hevn.get<T>(`/swaps/${encodeURIComponent(swapId)}`);
   }
 
@@ -369,14 +452,32 @@ export class Swaps {
     return this.hevn.verifier.coSign(swap, expect, APPROVAL_WINDOW_MS.swap);
   }
 
-  send(input: SwapCreateInput, expect: FlowExpectation, options: FlowOptions = {}): Promise<Settlement<Swap>> {
+  async send(input: SwapCreateInput, expect: FlowExpectation, options: FlowOptions = {}): Promise<Settlement<Swap>> {
+    const move = Hevn.isAccountId(input.sourceAccount) || Hevn.isAccountId(input.destinationAccount);
     return this.hevn.coSign(
-      (idempotencyKey) => this.create(input, { idempotencyKey }),
+      async (idempotencyKey) => {
+        const swap = await this.create(input, { idempotencyKey });
+        return move ? this.hevn.verifier.move(swap, input) : swap;
+      },
       (swap) => `/swaps/${encodeURIComponent(swap.id)}/confirm`,
-      expect,
+      move ? await this.moveExpectation(input, expect) : expect,
       APPROVAL_WINDOW_MS.swap,
       options,
+      input.sourceAccount,
     );
+  }
+
+  private async moveExpectation(input: SwapCreateInput, expect: FlowExpectation): Promise<FlowExpectation> {
+    if (!expect.debit) throw new IntentRefused('authorization_kind', 'A move to or from a sub account is a debit, and no expected debit was given.');
+    const from = await this.hevn.walletOf(input.sourceAccount);
+    const to = await this.hevn.walletOf(input.destinationAccount);
+    if (HexCheck.same(from, to) || (expect.debit.address && !HexCheck.same(expect.debit.address, to))) {
+      throw new IntentRefused('account_mismatch', `The move must pay ${to}, the address of ${input.destinationAccount}.`, { from, to });
+    }
+    if (expect.debit.from && !HexCheck.same(expect.debit.from, from)) {
+      throw new IntentRefused('account_mismatch', `The move must leave ${from}, the address of ${input.sourceAccount}.`, { from, to });
+    }
+    return { ...expect, debit: { ...expect.debit, address: to, from }, intent: undefined, transfer: undefined, allow: ['debit'] };
   }
 }
 
@@ -508,16 +609,16 @@ export class Contacts {
     return this.hevn.get<T>(`/contacts/${encodeURIComponent(contactId)}`);
   }
 
-  update<T = unknown>(contactId: string, body: Record<string, unknown>): Promise<T> {
-    return this.hevn.patch<T>(`/contacts/${encodeURIComponent(contactId)}`, body);
+  update<T = unknown>(contactId: string, body: Record<string, unknown>, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.hevn.patch<T>(`/contacts/${encodeURIComponent(contactId)}`, body, options);
   }
 
-  remove<T = unknown>(contactId: string): Promise<T> {
-    return this.hevn.delete<T>(`/contacts/${encodeURIComponent(contactId)}`);
+  remove<T = unknown>(contactId: string, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.hevn.delete<T>(`/contacts/${encodeURIComponent(contactId)}`, options);
   }
 
-  capabilities<T = unknown>(contactId: string): Promise<T> {
-    return this.hevn.get<T>(`/contacts/${encodeURIComponent(contactId)}/capabilities`);
+  capabilities<T = unknown>(contactId: string, query?: { amount?: MoneyAmount }): Promise<T> {
+    return this.hevn.get<T>(`/contacts/${encodeURIComponent(contactId)}/capabilities`, query);
   }
 }
 
@@ -528,24 +629,20 @@ export class Banks {
     this.hevn = hevn;
   }
 
-  list<T = unknown>(query?: Query): Promise<T> {
-    return this.hevn.get<T>('/banks', query);
+  list<T = RailList>(): Promise<T> {
+    return this.hevn.get<T>('/banks');
   }
 
-  open<T = unknown>(body: Record<string, unknown>, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.post<T>('/banks', body, options);
+  open<T = Rail>(input: RailOpenInput, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.hevn.post<T>('/banks', input, options);
   }
 
-  get<T = unknown>(rail: string): Promise<T> {
-    return this.hevn.get<T>(`/banks/${encodeURIComponent(rail)}`);
+  get<T = Rail>(product: string, query?: { accountId?: string }): Promise<T> {
+    return this.hevn.get<T>(`/banks/${encodeURIComponent(product)}`, query);
   }
 
-  requirements<T = unknown>(rail: string): Promise<T> {
-    return this.hevn.get<T>(`/banks/${encodeURIComponent(rail)}/requirements`);
-  }
-
-  rate<T = unknown>(rail: string, query?: Query): Promise<T> {
-    return this.hevn.get<T>(`/banks/${encodeURIComponent(rail)}/rate`, query);
+  rate<T = RailRate>(product: string): Promise<T> {
+    return this.hevn.get<T>(`/banks/${encodeURIComponent(product)}/rate`);
   }
 }
 
@@ -556,15 +653,15 @@ export class Payins {
     this.hevn = hevn;
   }
 
-  create<T = unknown>(body: Record<string, unknown>, options: { idempotencyKey?: string } = {}): Promise<T> {
-    return this.hevn.post<T>('/payins', body, options);
+  create<T = Payin>(input: PayinCreateInput, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.hevn.post<T>('/payins', input, options);
   }
 
-  instructions<T = unknown>(payinId: string, body: Record<string, unknown> = {}): Promise<T> {
-    return this.hevn.post<T>(`/payins/${encodeURIComponent(payinId)}/instructions`, body);
+  instructions<T = PayinInstructions>(payinId: string, body: Record<string, unknown> = {}, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.hevn.post<T>(`/payins/${encodeURIComponent(payinId)}/instructions`, body, options);
   }
 
-  get<T = unknown>(payinId: string): Promise<T> {
+  get<T = Payin>(payinId: string): Promise<T> {
     return this.hevn.get<T>(`/payins/${encodeURIComponent(payinId)}`);
   }
 }
@@ -576,7 +673,7 @@ export class Transactions {
     this.hevn = hevn;
   }
 
-  list<T = unknown>(query?: Query): Promise<Page<T>> {
+  list<T = Transaction>(query?: Query): Promise<Page<T>> {
     return this.hevn.get<Page<T>>('/transactions', query);
   }
 
@@ -584,7 +681,7 @@ export class Transactions {
     return this.hevn.get<T>('/transactions/summary', query);
   }
 
-  get<T = unknown>(transactionId: string): Promise<T> {
+  get<T = TransactionDetail>(transactionId: string): Promise<T> {
     return this.hevn.get<T>(`/transactions/${encodeURIComponent(transactionId)}`);
   }
 
@@ -613,6 +710,22 @@ export class Documents {
   }
 }
 
+export class Catalog {
+  readonly hevn: Hevn;
+
+  constructor(hevn: Hevn) {
+    this.hevn = hevn;
+  }
+
+  chains<T = ChainList>(): Promise<T> {
+    return this.hevn.get<T>('/chains');
+  }
+
+  rate<T = Rate>(from: string, to: string): Promise<T> {
+    return this.hevn.get<T>('/rates', { from, to });
+  }
+}
+
 export class Sandbox {
   readonly hevn: Hevn;
 
@@ -628,8 +741,8 @@ export class Sandbox {
     return this.hevn.post<T>('/sandbox/deposits', body, options);
   }
 
-  completePayin<T = unknown>(payinId: string, body: Record<string, unknown> = {}): Promise<T> {
-    return this.hevn.post<T>(`/sandbox/payins/${encodeURIComponent(payinId)}/complete`, body);
+  completePayin<T = unknown>(payinId: string, body: Record<string, unknown> = {}, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.hevn.post<T>(`/sandbox/payins/${encodeURIComponent(payinId)}/complete`, body, options);
   }
 
   /** Plays the compliance reviewer on the client's latest KYB application: `approved`, or `rfi` / `rejected` with a comment. */
@@ -637,7 +750,7 @@ export class Sandbox {
     return this.hevn.post<T>('/sandbox/kyb/status', body);
   }
 
-  payoutStatus<T = unknown>(payoutId: string, body: Record<string, unknown>): Promise<T> {
-    return this.hevn.post<T>(`/sandbox/payouts/${encodeURIComponent(payoutId)}/status`, body);
+  payoutStatus<T = unknown>(payoutId: string, body: Record<string, unknown>, options: { idempotencyKey?: string } = {}): Promise<T> {
+    return this.hevn.post<T>(`/sandbox/payouts/${encodeURIComponent(payoutId)}/status`, body, options);
   }
 }
