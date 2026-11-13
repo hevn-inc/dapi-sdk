@@ -1,0 +1,32 @@
+{
+  "name": "hevn-cli",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Interactive terminal app for your own HEVN account, built on @hevn/dapi-sdk",
+  "type": "module",
+  "bin": {
+    "hevn": "./bin/hevn.mjs"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node bin/hevn.mjs",
+    "preview": "tsx fixtures/preview.tsx",
+    "frames": "tsx tests/frames.tsx",
+    "test": "tsx --test \"tests/*.test.tsx\"",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hevn/dapi-sdk": "file:..",
+    "ink": "8.0.0",
+    "react": "19.3.1",
+    "tsx": "4.23.15"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "@types/react": "19.3.0",
+    "ink-testing-library": "4.0.0",
+    "typescript": "5.9.3"
+  }
+}
