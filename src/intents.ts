@@ -2,7 +2,7 @@ export type Hex = `0x${string}`;
 export type MoneyAmount = string;
 export type ClientId = `cl_${string}`;
 export type AccountId = `acc_${string}`;
-export type AccountKey = 'USDC' | 'EURC' | 'RD' | 'USDC_ARB' | 'FDIC_USD' | 'FDIC_EUR' | 'KYC_CARDS';
+export type AccountKey = 'USDC' | 'EURC' | 'RD' | 'FDIC_USD' | 'FDIC_EUR' | 'KYC_CARDS';
 export type AccountChain = 'base' | 'arb' | 'eth' | 'op' | 'pol' | 'sol';
 export type RailProduct = 'us' | 'swift' | 'eu' | 'uae' | 'uk' | 'br' | 'mx' | 'co' | 'ar' | 'au' | 'ng' | 'ca' | 'dk' | 'no' | (string & {});
 
@@ -611,7 +611,7 @@ export interface ContactCapabilities {
 /** A bank transfer into a virtual account, or, without `bankId`, a faucet transfer to the main wallet or to the sub account in `accountId`. */
 export type SandboxDepositInput =
   | { amount: MoneyAmount; bankId: string; remitter?: string; paymentReference?: string; token?: never; accountId?: never }
-  | { amount: MoneyAmount; token?: 'USDC' | 'EURC' | 'RD' | 'USDC_ARB'; accountId?: AccountId; bankId?: never; remitter?: never; paymentReference?: never };
+  | { amount: MoneyAmount; token?: 'USDC' | 'EURC' | 'RD'; accountId?: AccountId; bankId?: never; remitter?: never; paymentReference?: never };
 
 export interface SandboxCredit {
   depositId: string;

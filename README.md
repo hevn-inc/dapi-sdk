@@ -97,8 +97,8 @@ payButton.onclick = async () => {
 };
 ```
 
-- Configure the window in the HEVN app: Developer console → **Sign-in window**. **Allowed origins**
-  lists the sites a session may return to (`https://…`; `http://localhost:<port>` for development);
+- Configure the window in the HEVN app: Settings → Partner program → Developer keys → **Sign-in window**.
+  **Allowed sites** lists the sites a session may return to (`https://…`; `http://localhost:<port>` for development);
   `connect.session` refuses any other `redirectUri` with `redirect_uri_not_allowed`. To brand the window
   with your title, logo and colours, write to HEVN; without them it shows HEVN's own look.
 - Pass `email` to `link` (or `run`) when you already ask for it in your own UI. The window then sends a
@@ -456,7 +456,6 @@ Every example is a short script for one realistic job, grouped by entry point.
 | `bank-payout.ts [amount] [settled\|refunded\|failed]`       | Saves a SEPA beneficiary, prices it, pays it, and moves the partner side (sandbox)                                                                                           |
 | `payroll.ts <run-id> [amount]`                              | Pays two contractors with keys derived from the run, so re-driving a run never pays twice                                                                                    |
 | `swap.ts [from] [to] [amount]`                              | Previews and books a swap between the accounts of your main wallet; refused in the sandbox                                                                                   |
-| `arb-account.ts [amount]`                                   | Reads the `USDC_ARB` account (USDC on Arbitrum, at your main wallet's address), where to deposit to it, its ledger rows, and the refusal to spend from it                    |
 
 ```bash
 export HEVN_KEY_PEM=./hevn-sandbox.pem HEVN_EMAIL=integrator@example.com  # HEVN_ENV=production for prod
@@ -478,7 +477,7 @@ prompt in front of every `payouts.send` and `swaps.send`. `cd cli && npm install
 ```bash
 npm test             # unit tests: nothing leaves the machine
 npm run typecheck
-npm run format       # prettier; format:check in CI
+npm run format       # prettier; run format:check before pushing
 ```
 
 The payload and hash vectors in `_tests/fixtures.ts` come from HEVN's own server-side encoder, so a change on either
@@ -502,7 +501,7 @@ faucet that only tops up a wallet holding less than 1, at most 1 per payout, 60 
 **Own account** (`own-account.e2e.ts`) runs the scripts in `examples/own-account/` as child processes and checks the
 money afterwards: a 0.10 payout from your main wallet to a fresh address (read on chain through
 `_tests/e2e/wallet.ts`), a transfer to a ready client when there is one, a SEPA payout settled and another refunded,
-a payroll run driven twice that pays once, the `USDC_ARB` account, and the swap refusal. The main wallet is topped up
+a payroll run driven twice that pays once, and the swap refusal. The main wallet is topped up
 from the faucet when it runs low.
 
 **Sub accounts** (`sub-accounts.e2e.ts`) runs on your own account: opens two USDC sub accounts (the same two on every
@@ -514,11 +513,10 @@ When it ends it sweeps both sub accounts back into your main wallet. A step whos
 its reason: `safe_mode_required`, a virtual account that stays `preparing` with its blockers, a sub account that
 already holds 1 USDC.
 
-**External wallets** (`external-wallets.e2e.ts`) creates one company client (found again by its email on later runs,
-so it counts once against the sandbox's client limit), registers a wallet generated for the run as its external
-account, gets the KYB application approved through the sandbox, opens a `us` virtual account on the account, plays a
-1.00 bank deposit and checks the USDC on chain, then books two payouts from the account: one driven to `settled`,
-one to `refunded`. It archives the account when it ends.
+**External wallets** (`external-wallets.e2e.ts`) creates one company client (found again by its email on later runs),
+registers a wallet generated for the run as its external account, gets the KYB application approved through the
+sandbox, opens a `us` virtual account on the account, plays a 1.00 bank deposit and checks the USDC on chain, then
+books two payouts from the account: one driven to `settled`, one to `refunded`. It archives the account when it ends.
 
 - Without the grant, `externalWallets.create` answers `403 client_creation_not_enabled` and every step skips. While
   HEVN still reviews the client request the suite skips after two minutes; run it again later.
