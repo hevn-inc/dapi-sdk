@@ -456,7 +456,6 @@ Every example is a short script for one realistic job, grouped by entry point.
 | `bank-payout.ts [amount] [settled\|refunded\|failed]`       | Saves a SEPA beneficiary, prices it, pays it, and moves the partner side (sandbox)                                                                                           |
 | `payroll.ts <run-id> [amount]`                              | Pays two contractors with keys derived from the run, so re-driving a run never pays twice                                                                                    |
 | `swap.ts [from] [to] [amount]`                              | Previews and books a swap between the accounts of your main wallet; refused in the sandbox                                                                                   |
-| `arb-account.ts [amount]`                                   | Reads the `USDC_ARB` account (USDC on Arbitrum, at your main wallet's address), where to deposit to it, its ledger rows, and the refusal to spend from it                    |
 
 ```bash
 export HEVN_KEY_PEM=./hevn-sandbox.pem HEVN_EMAIL=integrator@example.com  # HEVN_ENV=production for prod
@@ -502,7 +501,7 @@ faucet that only tops up a wallet holding less than 1, at most 1 per payout, 60 
 **Own account** (`own-account.e2e.ts`) runs the scripts in `examples/own-account/` as child processes and checks the
 money afterwards: a 0.10 payout from your main wallet to a fresh address (read on chain through
 `_tests/e2e/wallet.ts`), a transfer to a ready client when there is one, a SEPA payout settled and another refunded,
-a payroll run driven twice that pays once, the `USDC_ARB` account, and the swap refusal. The main wallet is topped up
+a payroll run driven twice that pays once, and the swap refusal. The main wallet is topped up
 from the faucet when it runs low.
 
 **Sub accounts** (`sub-accounts.e2e.ts`) runs on your own account: opens two USDC sub accounts (the same two on every
