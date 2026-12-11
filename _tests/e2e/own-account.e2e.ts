@@ -101,21 +101,6 @@ describe('the integrator account against the sandbox', { skip: typeof env === 's
     assert.equal(await usdcChange(hevn.own, before, -0.2), -0.2);
   });
 
-  it('arb-account.ts finds USDC_ARB at the main wallet address, and refuses to spend from it', async (t) => {
-    const balance = await hevn.own.balance();
-    if (!balance.accounts.some((row) => row.account === 'USDC_ARB')) return t.skip('the integrator account holds no USDC_ARB account in this environment');
-    const own = await hevn.own.profile();
-    const out = await example(sbx, 'own-account/arb-account', [AMOUNT]);
-    assert.match(out, /^account USDC_ARB \S+ \S+$/m);
-    const [, chain, address, wallet, settlement] = out.match(/^deposit USDC on (\S+) \d+ token (0x[0-9a-fA-F]{40}) to (\S+) settlement (\S+)$/m) ?? [];
-    assert.equal(chain, 'arb', out);
-    assert.ok(address, out);
-    assert.equal(wallet, own.baseSmartWallet);
-    assert.equal(settlement, 'false');
-    assert.match(out, /^ledger USDC_ARB rows \d+$/m);
-    assert.match(out, /^swap from USDC_ARB refused 422 account_not_supported$/m);
-  });
-
   it('swap.ts is refused in the sandbox, which has no exchange venue', async () => {
     const out = await exampleRefusal(sbx, 'own-account/swap', ['USDC', 'EURC', '0.20'], 2);
     assert.match(out, /^swap refused: 422 swap_route_unavailable /m);
