@@ -119,13 +119,14 @@ button.onclick = async () => {
 
 - `link`, `sign` and `verify` take the session object or its `url`. With the object, the window stops waiting at the
   session's `expiresAt`.
+- `sign` resolves `{ status, payoutId, quoteId, reference }`. The window answers the `po_…` payout id; `quoteId` is the
+  same id without `po_`, for `payouts.status(quoteId)`.
 - The `redirectUri` page calls `HevnConnect.complete()` once. It hands the result back over a `BroadcastChannel`
   and closes the window; only a result carrying the session's `state` settles the call.
 - Pass `email` when your own UI already asks for it: the window sends a one-time code to that address.
 - A refusal rejects with `HevnConnectError` and its `code`. The window answers `access_denied`, `already_registered`,
   `already_linked`, `account_mismatch`, `not_found`, `unsupported`, `expired`, `invalid_request` or `failed`. The SDK
   adds `invalid_session`, `popup_blocked`, `timeout` and `aborted`.
-- `HevnConnect.open({ display: 'tab' })` opens a tab instead of a popup.
 
 `demo-app/` is this integration as a small Next.js site.
 
@@ -217,7 +218,9 @@ A debit (`executionContract.mode` `deposit_address`):
   token, to the deposit address, of the expected amount.
 - The deposit address is the same in the submit answer, in `recipient` and in the operation, and equals
   `expect.debit.address` when given. A move pays the address the SDK read for the destination account.
-- The amount is `expect.debit.amount`, or the quote's `fromAmount` when none is given.
+- The amount is `expect.debit.amount`, or the quote's `fromAmount` when none is given. When the input names an
+  `amount`, `book` and `send` first refuse a quote whose `fromAmount` differs from it (`quote_mismatch`). A quote
+  priced by `amountTo` has no such bound: pin `expect.quote.fromAmount` or `expect.debit.amount` for it.
 
 A signed order (`message_signature`, main wallet only):
 
