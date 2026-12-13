@@ -233,6 +233,21 @@ describe('own.payouts.send', () => {
     await hevn(fakeApi(handlers()).fetchImpl).own.payouts.send({ contactId: CONTACT_ID, amount: 4 }, { debit: { amount: '5' } });
   });
 
+  it('refuses a quote that debits another amount than the one asked, before submitting or signing it', async () => {
+    const { routes, fetchImpl } = fakeApi({
+      'POST /payouts/quote': ok(payoutQuote({ fromAmount: 500 })),
+      'POST /payouts/quote/submit': ok(submission()),
+      'GET /user/accounts?include=wallets': WALLETS,
+      ...signingHandlers(prepared(operation())),
+    });
+    await assert.rejects(
+      hevn(fetchImpl).own.payouts.send({ contactId: CONTACT_ID, amount: 5 }, { debit: { amount: '500' } }),
+      (error: IntentRefused) => error.code === 'quote_mismatch' && error.details.field === 'fromAmount',
+    );
+    assert.ok(!routes().includes('POST /payouts/quote/submit'));
+    assert.ok(!routes().includes('POST /signing/submit'));
+  });
+
   it('prepares again when the approval is no longer usable, and reads the status when the payment was already sent', async () => {
     const { routes, fetchImpl } = fakeApi({
       'POST /payouts/quote': ok(payoutQuote()),

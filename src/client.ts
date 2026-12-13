@@ -432,6 +432,7 @@ export class Payouts<Account extends HevnAccount = HevnAccount> {
     if (quote.contactId != null && quote.contactId !== input.contactId) {
       throw new IntentRefused('quote_mismatch', `The quote pays contact ${quote.contactId}, not ${input.contactId}.`);
     }
+    if (input.amount !== undefined) this.account.hevn.verifier.quote(quote, { fromAmount: input.amount });
     const submission = await this.submit(quote.quoteId, { paymentReference, purpose, documentIds: input.documentIds });
     return { quote, submission };
   }
@@ -535,6 +536,7 @@ export class Swaps extends SwapQuotes<OwnAccount> {
   async book(input: SwapQuoteInput, expect: Expectation = {}): Promise<{ quote: SwapQuote; submission: Submission }> {
     const { verifier } = this.account.hevn;
     const quote = verifier.quote(await this.quote<SwapQuote>(input), expect.quote ?? {});
+    if (input.amount !== undefined) verifier.quote(quote, { fromAmount: input.amount });
     if (Swaps.isMove(input)) verifier.move(quote);
     return { quote, submission: await this.submit(quote.quoteId) };
   }
