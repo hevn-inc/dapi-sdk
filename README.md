@@ -173,7 +173,7 @@ The same calls on `hevn.own`, `hevn.connect.client(…)`, `hevn.clients.client(�
 | `accounts`     | `list()`, `get(id)`, `register({ chain, address, label? })`, `archive(id)`                               |
 | `approvals`    | `request({ quoteId })`, `list`, `get`, `cancel`: transfer requests a person approves                     |
 | `invoices`     | `list`, `create`, `get`, `update`, `shareLinks`, `pdfLink`, `proposePayment`                             |
-| `escrow`       | `list`, `get`, `config`, `actions`, `action`, `sync`: reads only                                         |
+| `escrow`       | `create(draft)`, `list`, `get`, `config`, `actions`, `action`, `sync`; actions are signed in the app     |
 | `sandbox`      | `treasury`, `deposit`, `faucet`, `completePayin`, `kybStatus`, `payoutStatus`                            |
 
 Lists use the API's own paging: a cursor for `/partner/clients` and `/escrow` (`clients.all()` walks it), an offset for
@@ -259,7 +259,7 @@ from the typed data. That a deposit address belongs to the payee is HEVN's word.
 | `documents.upload`, `documents.content`               | `kyb.upload({ entityId, slot, base64 })`; content upload removed by the API           |
 | `banks.get(product)`, `banks.rate(product)`           | `banks.list()`, `banks.depositRate(rail)`                                             |
 | `payins.create`, `payins.instructions`, `payins.get`  | `payins.quote`, `payins.submit`, `payins.status`                                      |
-| `transactions.summary`, escrow writes                 | Removed by the API; `escrow` reads remain                                             |
+| `transactions.summary`, escrow actions                | Removed by the API; `escrow.create` opens a draft, the app signs its actions          |
 | `transactions.list` → `{ items, nextCursor }`         | `{ transactions, total }`, offset paging                                              |
 | refusal codes `challenge_mismatch`, `escrow_mismatch` | gone; `unsupported_mode` is new                                                       |
 | `HevnApiError` (`status`, `code`, `details`)          | adds `requestId`, `fields`, `retryable`                                               |

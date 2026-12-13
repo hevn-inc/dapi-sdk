@@ -286,7 +286,7 @@ export abstract class HevnAccount extends Api {
   readonly transactions = new Transactions(this);
   readonly approvals = new Approvals(this);
   readonly invoices = new Invoices(this);
-  readonly escrow = new EscrowReads(this);
+  readonly escrow = new Escrow(this);
   readonly sandbox = new Sandbox(this);
 
   constructor(hevn: Hevn, accountHeader: string | undefined) {
@@ -976,7 +976,7 @@ export class Invoices {
   }
 }
 
-export class EscrowReads {
+export class Escrow {
   readonly account: HevnAccount;
 
   constructor(account: HevnAccount) {
@@ -985,6 +985,10 @@ export class EscrowReads {
 
   list<T = CursorPage<unknown>>(query?: Query): Promise<T> {
     return this.account.get<T>('/escrow', query);
+  }
+
+  create<T = unknown>(deal: Record<string, unknown>): Promise<T> {
+    return this.account.post<T>('/escrow', deal);
   }
 
   get<T = unknown>(escrowId: string): Promise<T> {

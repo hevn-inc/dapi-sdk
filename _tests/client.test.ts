@@ -436,6 +436,7 @@ describe('connect, clients and the other handles', () => {
       'GET /transactions?limit=50&offset=0&accountId=5b1c3e0a-9d44-4c1f-8e07-2f6a1d9b7c35': ok({ transactions: [], summary: null }),
       'POST /transfer_requests': () => ({ status: 202, body: { id: 'tr1', status: 'requested' } }),
       'GET /public/chains': ok({ tokens: [], chains: [] }),
+      'POST /escrow': () => ({ status: 201, body: { id: 'esc_1', status: 'draft' } }),
     });
     const client = hevn(fetchImpl);
     await client.own.sandbox.deposit({ amount: '1', bankId: 'b1' });
@@ -445,6 +446,8 @@ describe('connect, clients and the other handles', () => {
     await client.own.transactions.list({ limit: 50, offset: 0, accountId: SUB_ID });
     await client.own.approvals.request({ quoteId: QUOTE_ID }, { idempotencyKey: 'tr-1' });
     await client.catalog.chains();
+    await client.own.escrow.create({ receiver: 'cl_r', operator: 'cl_o', maxAmount: '1000000' });
+    assert.deepEqual(calls[7]!.body, { receiver: 'cl_r', operator: 'cl_o', maxAmount: '1000000' });
     assert.match(calls[0]!.headers['idempotency-key']!, /^[0-9a-f-]{36}$/);
     assert.equal(calls[1]!.headers['idempotency-key'], 'faucet-1');
     assert.equal(calls[5]!.headers['idempotency-key'], 'tr-1');
