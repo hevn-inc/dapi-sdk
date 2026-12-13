@@ -1,16 +1,16 @@
-// A customer wallet for the external-wallets e2e: an EOA on Base Sepolia that sends the ERC-20 transfer a wallet-funded
+// A customer wallet for the external-accounts e2e: an EOA on Base Sepolia that sends the ERC-20 transfer a wallet-funded
 // payout asks for. Built on viem, a devDependency of the tests only; the SDK itself does not import it.
 import { createPublicClient, createWalletClient, erc20Abi, http, type PublicClient, type WalletClient } from 'viem';
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from 'viem/accounts';
 import { base, baseSepolia } from 'viem/chains';
 
-import { HexCheck, type Hex, type WalletTransfer } from '../../src/index.ts';
+import { HexCheck, type Hex, type WalletFunding } from '../../src/index.ts';
 
 /** What the scenario needs from a customer wallet. */
 export interface TransferSender {
   readonly address: Hex;
   /** Sends the ERC-20 transfer of a wallet-funded payout and resolves with the hash once it is mined. */
-  send(transfer: WalletTransfer): Promise<Hex>;
+  send(transfer: WalletFunding): Promise<Hex>;
 }
 
 export class CustomerWallet implements TransferSender {
@@ -75,10 +75,10 @@ export class CustomerWallet implements TransferSender {
   }
 
   /** Sends exactly what a verified transfer instruction names, and nothing when it names another wallet or chain. */
-  async send(transfer: WalletTransfer): Promise<Hex> {
+  async send(transfer: WalletFunding): Promise<Hex> {
     if (!HexCheck.same(transfer.fromAddress, this.address)) throw new Error(`the transfer leaves ${transfer.fromAddress}, not ${this.address}`);
     if (transfer.chainId !== this.chainId) throw new Error(`the transfer is on chain ${transfer.chainId}, this wallet on ${this.chainId}`);
-    return this.sendTokens(transfer.tokenAddress, transfer.toAddress, BigInt(transfer.amountAtomic));
+    return this.sendTokens(transfer.tokenAddress as Hex, transfer.toAddress as Hex, BigInt(transfer.amountAtomic));
   }
 
   private async mined(hash: Hex): Promise<Hex> {
