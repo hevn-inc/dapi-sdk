@@ -11,5 +11,5 @@ await Example.run(async () => {
   console.log('virtual account', product, requested.bank?.status ?? 'requested', 'delivers to', accountId);
   for (const blocker of requested.blockers) console.log('waits on', blocker.code);
   const { transactions } = await account.transactions.list({ accountId, limit: 10 });
-  for (const row of transactions) console.log('ledger', row.id, row.status, row.type ?? '', row.createdAt ?? '');
+  for (const row of transactions) console.log('ledger', row.id, row.status, row.type, row.time);
 });

@@ -14,8 +14,9 @@ await Example.run(async () => {
     const page = await account.transactions.list({ limit, offset });
     for (const row of page.transactions) {
       count += 1;
-      const currency = String(row.currency ?? row.account ?? 'unknown');
-      totals.set(currency, (totals.get(currency) ?? 0) + Number(row.amount ?? 0));
+      const side = row.isIncome ? (row.to ?? row.from) : (row.from ?? row.to);
+      const currency = side?.currency ?? 'unknown';
+      totals.set(currency, (totals.get(currency) ?? 0) + (row.isIncome ? 1 : -1) * Number(side?.amount ?? 0));
     }
     if (page.transactions.length < limit) break;
   }

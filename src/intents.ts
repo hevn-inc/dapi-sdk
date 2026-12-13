@@ -512,12 +512,29 @@ export interface PayinStatus {
   createdAt: string;
 }
 
+export interface TransactionSide {
+  amount: number | string;
+  currency: string;
+  usdRate?: number | string | null;
+}
+
 export interface Transaction {
   id: string;
+  type: string;
   status: string;
-  type?: string;
-  accountId?: string | null;
-  createdAt?: string;
+  isIncome: boolean;
+  time: string;
+  name?: string | null;
+  from?: TransactionSide | null;
+  to?: TransactionSide | null;
+  fee?: TransactionSide | null;
+  account?: AccountKey | null;
+  accountId?: AccountId | null;
+  txHash?: string | null;
+  paymentReference?: string | null;
+  remitter?: string | null;
+  tag?: string | null;
+  hasAttachments?: boolean;
   [field: string]: unknown;
 }
 
@@ -644,11 +661,14 @@ export interface ExpectedTransfer {
   amount?: MoneyAmount;
 }
 
+export type AuthorizationKind = 'debit' | 'intent' | 'transfer';
+
 export interface Expectation {
   debit?: ExpectedDebit;
   intent?: ExpectedIntent;
   transfer?: ExpectedTransfer;
   quote?: ExpectedQuote;
+  allow?: AuthorizationKind[];
 }
 
 export interface DebitTerms {
