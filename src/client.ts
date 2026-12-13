@@ -484,6 +484,7 @@ export class SignedPayouts extends Payouts<OwnAccount> {
       return { quote, submission, funding, receipt: { quoteId: quote.quoteId, status: 'awaiting_funds' } };
     }
     const mode = submission.executionContract?.mode;
+    Signing.allowed(mode, expect);
     if (mode === 'deposit_address') {
       const terms = await this.account.signing.debitTerms(quote, submission, source, expect);
       const intent: SigningIntent = { kind: 'payout', quoteId: quote.quoteId, ...(options.proposalId ? { proposalId: options.proposalId } : {}) };
@@ -531,13 +532,30 @@ export class Swaps extends SwapQuotes<OwnAccount> {
     return this.account.transactions.status<T>(quoteId);
   }
 
+  async book(input: SwapQuoteInput, expect: Expectation = {}): Promise<{ quote: SwapQuote; submission: Submission }> {
+    const { verifier } = this.account.hevn;
+    const quote = verifier.quote(await this.quote<SwapQuote>(input), expect.quote ?? {});
+    if (Swaps.isMove(input)) verifier.move(quote);
+    return { quote, submission: await this.submit(quote.quoteId) };
+  }
+
   async send(input: SwapQuoteInput, expect: Expectation = {}, options: SendOptions = {}): Promise<Settlement<SwapQuote>> {
+    const { quote, submission } = await this.book(input, expect);
+    return this.fund(input, quote, submission, expect, options);
+  }
+
+  async fund(
+    input: SwapQuoteInput,
+    quote: SwapQuote,
+    submission: Submission,
+    expect: Expectation = {},
+    options: SendOptions = {},
+  ): Promise<Settlement<SwapQuote>> {
     const { verifier } = this.account.hevn;
     const move = Swaps.isMove(input);
-    const quote = verifier.quote(await this.quote<SwapQuote>(input), expect.quote ?? {});
-    const route = move ? await this.moveRoute(input, quote, expect) : undefined;
-    const submission = await this.submit(quote.quoteId);
     const mode = submission.executionContract?.mode;
+    Signing.allowed(mode, move ? { ...expect, allow: ['debit'] } : expect);
+    const route = move ? await this.moveRoute(input, quote, expect) : undefined;
     if (mode === 'deposit_address') {
       const terms = route ?? (await this.account.signing.debitTerms(quote, submission, input.fromToken ?? 'USDC', expect));
       const intent: SigningIntent = { kind: 'swap', quoteId: quote.quoteId };
@@ -559,8 +577,7 @@ export class Swaps extends SwapQuotes<OwnAccount> {
   }
 
   private async moveRoute(input: SwapQuoteInput, quote: SwapQuote, expect: Expectation): Promise<DebitTerms> {
-    const { verifier } = this.account.hevn;
-    verifier.move(quote);
+    this.account.hevn.verifier.move(quote);
     const source = input.from ?? 'hevn';
     const destination = input.to ?? 'hevn';
     const from = await this.account.walletOf(source);
@@ -592,6 +609,20 @@ export class Signing {
 
   constructor(account: OwnAccount) {
     this.account = account;
+  }
+
+  static allowed(mode: string | undefined, expect: Expectation): void {
+    if (!expect.allow) return;
+    const kind = mode === 'deposit_address' ? 'debit' : mode === 'message_signature' || mode === 'order_signature' ? 'intent' : undefined;
+    if (kind && !expect.allow.includes(kind)) {
+      throw new IntentRefused(
+        'authorization_kind',
+        `The quote is executed as ${kind === 'debit' ? 'a debit' : 'a signed order'}, which this payment did not allow.`,
+        {
+          mode,
+        },
+      );
+    }
   }
 
   prepare<T = SigningPrepared>(intent: SigningIntent, requestExpiry: number): Promise<T> {

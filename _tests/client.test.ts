@@ -288,7 +288,7 @@ describe('own.payouts.send', () => {
     );
   });
 
-  it('signs a signed-message payout as the replay-safe wrap for the main wallet, and refuses a mode it cannot check', async () => {
+  it('signs a signed-message payout as the replay-safe wrap for the main wallet, and refuses a mode it cannot check or was not allowed', async () => {
     const { calls, fetchImpl } = fakeApi({
       'POST /payouts/quote': ok(payoutQuote()),
       'POST /payouts/quote/submit': ok(submission({ mode: 'message_signature', digest: DIGEST, depositAddress: null })),
@@ -299,6 +299,12 @@ describe('own.payouts.send', () => {
     const { receipt } = await hevn(fetchImpl).own.payouts.send({ contactId: CONTACT_ID, amount: 5 });
     assert.equal(receipt.execution?.status, 'processing');
     assert.deepEqual(calls[3]!.body!.intent, { kind: 'quote_signature', quoteId: QUOTE_ID, family: 'payout' });
+
+    const debit = fakeApi({ 'POST /payouts/quote': ok(payoutQuote()), 'POST /payouts/quote/submit': ok(submission()) });
+    await assert.rejects(
+      hevn(debit.fetchImpl).own.payouts.send({ contactId: CONTACT_ID, amount: 5 }, { allow: ['intent'] }),
+      (error: IntentRefused) => error.code === 'authorization_kind',
+    );
 
     const routed = fakeApi({ 'POST /payouts/quote': ok(payoutQuote()), 'POST /payouts/quote/submit': ok(submission({ mode: 'transaction' })) });
     await assert.rejects(
@@ -360,6 +366,26 @@ describe('own.swaps.send', () => {
     await assert.rejects(
       hevn(charging.fetchImpl).own.swaps.send({ from: SUB_ID, to: SECOND_SUB_ID, amount: 5 }),
       (error: IntentRefused) => error.code === 'account_mismatch',
+    );
+  });
+
+  it('books a move once and funds the same quote again after a refused operation', async () => {
+    const good = prepared(operation({ from: SUB_WALLET, to: SMART_WALLET }), { recipient: SMART_WALLET });
+    const bad = prepared(operation({ from: SUB_WALLET, to: SMART_WALLET, amountAtomic: 6_000_000n }), { recipient: SMART_WALLET });
+    const { routes, fetchImpl } = fakeApi({
+      ...moveHandlers(good),
+      [`GET /user/accounts/${SUB_ID}`]: [ok(subAccount()), ok(subAccount()), ok(subAccount()), ok(subAccount())],
+      'POST /signing/payload': [ok(bad), ok(good)],
+    });
+    const input = { from: SUB_ID, to: 'hevn' as const, amount: 5 };
+    const { swaps } = hevn(fetchImpl).own;
+    const { quote, submission } = await swaps.book(input);
+    await assert.rejects(swaps.fund(input, quote, submission, {}, { attempts: 1 }), (error: IntentRefused) => error.code === 'operation_mismatch');
+    const { receipt } = await swaps.fund(input, quote, submission, {}, { attempts: 1 });
+    assert.equal(receipt.status, 'confirmed');
+    assert.deepEqual(
+      routes().filter((route) => route.startsWith('POST /moves')),
+      ['POST /moves/quote', 'POST /moves/quote/submit'],
     );
   });
 });
