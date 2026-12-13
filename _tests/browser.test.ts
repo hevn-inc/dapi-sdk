@@ -78,7 +78,7 @@ describe('HevnConnect', () => {
     const signed = hevn.sign(session('sign-1', 'https://app.example'));
     await navigated(popup);
     callback('https://partner.example/cb?status=submitted&payout=po_quote-1&reference=0xop&state=sign-1');
-    assert.deepEqual(await signed, { status: 'submitted', payoutId: 'po_quote-1', reference: '0xop' });
+    assert.deepEqual(await signed, { status: 'submitted', payoutId: 'po_quote-1', quoteId: 'quote-1', reference: '0xop' });
 
     popup.location.href = 'about:blank';
     const refused = hevn.sign(session('sign-2', 'https://app.example'));

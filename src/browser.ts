@@ -30,6 +30,7 @@ export interface LinkResult {
 export interface SignResult {
   status: string;
   payoutId: string;
+  quoteId: string;
   reference: string | null;
 }
 
@@ -105,9 +106,11 @@ export class HevnConnectWindow {
 
   async sign(session: SessionInput): Promise<SignResult> {
     const result = await this.run(session);
+    const payoutId = HevnConnectWindow.required(result, 'payout');
     return {
       status: HevnConnectWindow.required(result, 'status'),
-      payoutId: HevnConnectWindow.required(result, 'payout'),
+      payoutId,
+      quoteId: payoutId.replace(/^po_/, ''),
       reference: result.reference ?? null,
     };
   }
