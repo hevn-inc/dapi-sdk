@@ -2,7 +2,7 @@ import { keccak_256 } from '@noble/hashes/sha3.js';
 
 import { HexCheck } from './encoding.ts';
 import { ENTRY_POINT_V06, SMART_WALLET_FACTORY } from './environment.ts';
-import type { DebitOperation, Hex } from './intents.ts';
+import type { Hex, PreparedUserOperation, UserOperationRpc } from './intents.ts';
 import { IntentRefused } from './payload.ts';
 
 export interface BatchCall {
@@ -120,21 +120,21 @@ export class UserOperation {
     return new IntentRefused('operation_mismatch', message, { field, ...details });
   }
 
-  static quantity(operation: DebitOperation, field: (typeof UserOperation.QUANTITIES)[number]): bigint {
+  static quantity(operation: UserOperationRpc, field: (typeof UserOperation.QUANTITIES)[number]): bigint {
     const value: unknown = operation[field];
     if (typeof value !== 'string' || !Abi.QUANTITY.test(value)) throw UserOperation.refuse(field, `operation.${field} is not a hex quantity.`);
     return BigInt(value);
   }
 
-  static blob(operation: DebitOperation, field: (typeof UserOperation.BLOBS)[number]): Buffer {
+  static blob(operation: UserOperationRpc, field: (typeof UserOperation.BLOBS)[number]): Buffer {
     const value: unknown = operation[field];
     if (typeof value !== 'string' || !Abi.DATA.test(value)) throw UserOperation.refuse(field, `operation.${field} is not hex bytes.`);
     return Buffer.from(value.slice(2), 'hex');
   }
 
-  static hash(operation: DebitOperation, chainId: number): Hex {
+  static hash(operation: UserOperationRpc, entryPoint: string, chainId: number): Hex {
     if (!HexCheck.isAddress(operation.sender)) throw UserOperation.refuse('sender', 'operation.sender is not a 20-byte address.');
-    if (!HexCheck.isAddress(operation.entryPoint)) throw UserOperation.refuse('entryPoint', 'operation.entryPoint is not a 20-byte address.');
+    if (!HexCheck.isAddress(entryPoint)) throw UserOperation.refuse('entryPoint', 'entryPoint is not a 20-byte address.');
     const packed = Abi.keccak(
       Abi.address(operation.sender),
       Abi.uint(UserOperation.quantity(operation, 'nonce')),
@@ -147,7 +147,7 @@ export class UserOperation {
       Abi.uint(UserOperation.quantity(operation, 'maxPriorityFeePerGas')),
       Abi.keccak(UserOperation.blob(operation, 'paymasterAndData')),
     );
-    return Abi.hex(Abi.keccak(packed, Abi.address(operation.entryPoint), Abi.uint(BigInt(chainId))));
+    return Abi.hex(Abi.keccak(packed, Abi.address(entryPoint), Abi.uint(BigInt(chainId))));
   }
 
   static batch(calls: BatchCall[]): Buffer {
@@ -209,21 +209,29 @@ export class UserOperation {
     }
   }
 
-  static verify(operation: DebitOperation | null | undefined, expected: ExpectedOperation): DebitOperation {
-    if (!operation || typeof operation !== 'object') {
-      throw UserOperation.refuse('operation', 'The debit does not carry the operation its approval signs, so the hash cannot be checked.');
+  static verify(prepared: PreparedUserOperation | null | undefined, expected: ExpectedOperation): UserOperationRpc {
+    const operation = prepared?.operation;
+    if (!prepared || typeof prepared !== 'object' || !operation || typeof operation !== 'object') {
+      throw UserOperation.refuse('operation', 'The approval does not come with the operation it signs, so its hash cannot be checked.');
     }
     const differs = (field: string, actual: unknown, wanted: unknown) =>
       UserOperation.refuse(field, `The signed operation's ${field} is ${String(actual)}, expected ${String(wanted)}.`, { actual, expected: wanted });
 
-    const hash = UserOperation.hash(operation, expected.chainId);
+    if (prepared.chainId !== expected.chainId) throw differs('chainId', prepared.chainId, expected.chainId);
+    if (!HexCheck.same(prepared.entryPoint, ENTRY_POINT_V06)) throw differs('entryPoint', prepared.entryPoint, ENTRY_POINT_V06);
+    const hash = UserOperation.hash(operation, prepared.entryPoint, expected.chainId);
     if (!HexCheck.same(hash, expected.signedHash)) {
-      throw UserOperation.refuse('hash', 'The approval signs a hash other than the hash of the operation the debit carries.', {
+      throw UserOperation.refuse('hash', 'The approval signs a hash other than the hash of the operation it comes with.', {
         signed: expected.signedHash,
         recomputed: hash,
       });
     }
-    if (!HexCheck.same(operation.entryPoint, ENTRY_POINT_V06)) throw differs('entryPoint', operation.entryPoint, ENTRY_POINT_V06);
+    if (!HexCheck.same(hash, prepared.userOperationHash)) throw differs('userOperationHash', prepared.userOperationHash, hash);
+    if (prepared.coOwner != null) {
+      throw UserOperation.refuse('coOwner', 'The operation is sent by a co-owner wallet; a signing key signs only for its own account.', {
+        coOwner: prepared.coOwner,
+      });
+    }
     if (!HexCheck.same(operation.sender, expected.source)) throw differs('sender', operation.sender, expected.source);
     UserOperation.requireKnownFactory(UserOperation.blob(operation, 'initCode'));
 

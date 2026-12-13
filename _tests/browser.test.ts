@@ -134,12 +134,15 @@ describe('HevnConnect', () => {
     assert.equal(callback('https://partner.example/cb?code=x'), false);
   });
 
-  it('gives up after the timeout or when the caller aborts', async () => {
+  it('gives up after the timeout, at the session expiry or when the caller aborts', async () => {
     const popup = new FakePopup();
     browser(popup);
     const controller = new AbortController();
     const slow = HevnConnect.open({ timeoutMs: 5 }).link(session('slow-1'));
     await assert.rejects(slow, (error: unknown) => error instanceof HevnConnectError && error.code === 'timeout');
+
+    const expiring = HevnConnect.open().sign({ url: session('expiring-1'), expiresAt: new Date(Date.now() + 5).toISOString() });
+    await assert.rejects(expiring, (error: unknown) => error instanceof HevnConnectError && error.code === 'timeout');
 
     const aborted = HevnConnect.open({ signal: controller.signal }).link(session('abort-1'));
     controller.abort();
