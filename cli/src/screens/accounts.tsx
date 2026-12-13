@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { Box, Text } from 'ink';
-import type { AccountId, SubAccountAsset } from '@hevn/dapi-sdk';
+import type { AccountId } from '@hevn/dapi-sdk';
+
+type SubAccountAsset = 'USDC' | 'RD';
 
 import { Form, Load, Select, Submit, useListCursor } from '../controls.tsx';
 import type { AccountRow, Holdings } from '../desk.ts';
@@ -67,7 +69,7 @@ export function AccountsScreen({ intent }: ScreenProps) {
           run={() => desk.hevn.own.accounts.open({ label: view.label, asset: view.asset })}
           onDone={(account) => {
             toast('ok', `Opened ${account.label ?? view.label} · ${account.asset}`);
-            setView({ mode: 'detail', ref: account.accountId });
+            setView({ mode: 'detail', ref: account.id });
           }}
           onCancel={() => setView({ mode: 'list' })}
         />
@@ -161,7 +163,7 @@ function AccountDetail({ account, onBack }: { account: AccountRow; onBack: () =>
             lines={3}
             watch={account.ref}
           >
-            {(page) => <ActivityList rows={page.items} limit={Math.max(3, viewport.rows - 24)} />}
+            {(page) => <ActivityList rows={page.transactions} limit={Math.max(3, viewport.rows - 24)} />}
           </Load>
         </Card>
       </Box>

@@ -110,9 +110,9 @@ export function RecipientsScreen({ intent }: ScreenProps) {
       <Card title="New recipient">
         <Submit
           label={`Saving ${view.name}`}
-          run={() => desk.hevn.own.contacts.create(view.body, { idempotencyKey: view.idempotencyKey })}
+          run={() => desk.hevn.own.contacts.create(view.body)}
           onDone={(contact) => {
-            toast('ok', `Saved recipient ${contact.name}`);
+            toast('ok', `Saved recipient ${view.name} (${contact.id})`);
             setView({ mode: 'list' });
           }}
           onCancel={() => setView({ mode: 'list' })}

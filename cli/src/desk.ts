@@ -5,38 +5,40 @@ import {
   Hevn,
   HevnApiError,
   IntentRefused,
-  TOKENS,
   type AccountId,
-  type AccountKey,
-  type AuthorizationKind,
-  type Client,
-  type CoSignExpectation,
+  type Bank,
+  type CapabilityOption,
   type Contact,
-  type ContactCapabilityOption,
+  type ContactCapabilities,
+  type Expectation,
   type Hex,
   type HevnOptions,
   type MoneyAmount,
-  type Page,
-  type Payin,
   type PayinInstructions,
-  type PayoutPreview,
-  type Rail,
-  type SandboxCredit,
+  type PayoutQuote,
+  type PayoutSubmission,
+  type Quote,
+  type SandboxTransfer,
+  type Submission,
+  type SwapQuoteInput,
   type SwapQuote,
+  type Transaction,
+  type User,
+  type WalletToken,
 } from '@hevn/dapi-sdk';
 
 import { Money } from './money.ts';
 
-export type AccountRef = AccountKey | AccountId;
+export type AccountRef = WalletToken | AccountId;
 
 export interface AccountRow {
   ref: AccountRef;
-  kind: 'main' | 'sub' | 'external';
+  kind: 'main' | 'sub' | 'external' | 'bank';
   token: string;
   label: string;
   address: string | null;
-  balance: MoneyAmount;
-  usd?: MoneyAmount;
+  balance: string;
+  usd?: string;
 }
 
 export interface Listing<Item> {
@@ -44,11 +46,42 @@ export interface Listing<Item> {
   truncated: boolean;
 }
 
+export interface Profile {
+  id: string;
+  name: string | null;
+  email: string | null;
+  status: string;
+  baseSmartWallet: string | null;
+  verifiedAt: string | null;
+  transferPolicy?: Record<string, unknown> | null;
+}
+
 export interface Holdings {
-  profile: Client;
-  totalUsd: MoneyAmount;
+  profile: Profile;
+  totalUsd: string;
   accounts: AccountRow[];
   truncated: boolean;
+}
+
+export type Rail = Bank & { opened: boolean; supportedAccounts: string[] };
+
+export interface RouteOption extends CapabilityOption {
+  bankId?: string;
+  method: string;
+  currency: string;
+  minAmount: number;
+  maxAmount?: number | null;
+  memoRequired: boolean;
+  purposeRequired: boolean;
+  documentsRequired: boolean;
+  blockers?: { code: string; message?: string }[];
+}
+
+export interface Estimate {
+  feeAmount: string | null;
+  fixedFee: string | null;
+  toAmount: string;
+  toCurrency: string;
 }
 
 export interface BankRoute {
@@ -57,13 +90,13 @@ export interface BankRoute {
 }
 
 export type TransferRequest =
-  | { kind: 'move'; source: AccountRow; destination: AccountRow; amount: MoneyAmount }
+  | { kind: 'move'; source: AccountRow; destination: AccountRow; amount: string }
   | {
       kind: 'payout';
       source: AccountRow;
       contact: Contact;
-      amount: MoneyAmount;
-      option?: ContactCapabilityOption;
+      amount: string;
+      option?: RouteOption;
       bank?: BankRoute;
       paymentReference?: string;
       purpose?: string;
@@ -71,7 +104,7 @@ export type TransferRequest =
 
 export type Transfer =
   | (Extract<TransferRequest, { kind: 'move' }> & { quote: SwapQuote })
-  | (Extract<TransferRequest, { kind: 'payout' }> & { estimate?: PayoutPreview });
+  | (Extract<TransferRequest, { kind: 'payout' }> & { estimate?: Estimate });
 
 export interface Order {
   transfer: Transfer;
@@ -82,25 +115,28 @@ export interface Sent {
   kind: Transfer['kind'];
   id: string;
   status: string;
-  authorization: AuthorizationKind | 'earlier' | 'none';
+  authorization: 'debit' | 'intent' | 'proposed' | 'earlier' | 'none';
   transactionHash?: string | null;
   failure?: string | null;
-  mismatch?: string;
 }
+
+type Booked =
+  | { kind: 'payout'; quote: PayoutQuote; submission: PayoutSubmission }
+  | { kind: 'move'; input: SwapQuoteInput; quote: SwapQuote; submission: Submission };
 
 export type SendResult = { outcome: 'done'; sent: Sent } | { outcome: 'unsigned' | 'unknown'; error: unknown };
 
 export interface PayinDraft {
   destination: AccountRow;
-  amount: MoneyAmount;
+  amount: string;
   currency: string;
   rail?: string;
   originChainId?: string;
 }
 
 export interface PayinTicket {
-  payin: Payin;
-  instructions: PayinInstructions;
+  payin: { id: string; status: string; quote: Quote };
+  instructions: PayinInstructions & { address?: string | null; chainId?: string | null; memo?: string | null };
 }
 
 export interface KybView {
@@ -123,9 +159,14 @@ export class Amount {
 export class Failure {
   static readonly HUMAN: Record<string, (details: Record<string, unknown>) => string> = {
     payout_bank_required: () => 'A payout to a bank recipient must name the bank account it goes through',
+    signing_key_signature_required: () => 'This payment needs a signature from your signing key',
+    signing_key_refused: () => 'HEVN refused the signing key: it is removed, unknown, or this machine is not on its allowed IPs',
+    signer_not_attached: () => 'Signing keys cannot sign payouts yet: enable them under Settings → Agent Controls → Signing keys',
+    quote_expired: () => 'The price expired before it was signed; price it again',
     payout_bank_mismatch: () => 'That bank account was opened on another of your accounts and cannot pay from this one',
     sandbox_faucet_balance_too_high: (details) =>
       `The faucet tops up only while your accounts hold less than ${details.threshold ?? 1} ${details.token ?? 'of the token'} together`,
+    insufficient_scope: (details) => `The API key lacks ${String(details.missingScopes ?? 'a scope')}`,
     idempotency_key_reused: () => 'This request key already names another request',
     account_not_found: () => 'That account does not exist or is not yours',
   };
@@ -153,27 +194,36 @@ export class Desk {
   static readonly SPENDABLE = new Set<string>(['USDC', 'EURC', 'RD']);
   static readonly PAGE = 50;
   static readonly MAX_PAGES = 10;
+  static readonly SETTLING = new Set(['submitted', 'unconfirmed', 'pending', 'incomplete', 'confirming', 'pending_deposit', 'awaiting_funds', 'processing']);
   static readonly CONFIRM_DEADLINE_MS = 20_000;
   static readonly PRODUCTION_HOST = new URL(ENVIRONMENTS.production.apiUrl).host;
+  static readonly KINDS: Record<string, AccountRow['kind']> = { base_smart_wallet: 'main', sub: 'sub', external: 'external', fdic: 'bank' };
 
   readonly hevn: Hevn;
   readonly overrides: string[];
   readonly confirmDeadlineMs: number;
   readonly signed = new Set<string>();
   pending: Order | null = null;
-  #confirms = 0;
+  identity = '';
+  readonly #booked = new Map<string, Booked>();
+  #submits = 0;
 
   constructor(options: DeskOptions) {
     const inner = options.fetch ?? fetch;
     this.hevn = new Hevn({
       ...options,
       fetch: (input, init) => {
-        if (new URL(String(input instanceof Request ? input.url : input)).pathname.endsWith('/confirm')) this.#confirms += 1;
+        if (new URL(String(input instanceof Request ? input.url : input)).pathname.endsWith('/signing/submit')) this.#submits += 1;
         return inner(input, init);
       },
     });
     this.overrides = options.overrides ?? [];
     this.confirmDeadlineMs = options.confirmDeadlineMs ?? Desk.CONFIRM_DEADLINE_MS;
+  }
+
+  static state(status: string): string {
+    if (status === 'confirmed' || status === 'completed') return 'settled';
+    return Desk.SETTLING.has(status) ? 'submitted' : status;
   }
 
   static address(value: string | null | undefined): Hex | undefined {
@@ -202,7 +252,7 @@ export class Desk {
     return transfer.source.kind === 'sub' || Desk.paysTo(transfer) !== undefined;
   }
 
-  static fees(estimate: PayoutPreview): MoneyAmount {
+  static fees(estimate: Estimate): string {
     return Money.sum([estimate.feeAmount ?? '0', estimate.fixedFee ?? '0']);
   }
 
@@ -216,12 +266,17 @@ export class Desk {
     return `${Money.show(transfer.amount)} ${transfer.source.token} from ${transfer.source.label} to ${to}`;
   }
 
-  static expectation(transfer: Transfer): CoSignExpectation {
+  static side(row: AccountRow): 'hevn' | AccountId {
+    return row.kind === 'main' ? 'hevn' : row.ref;
+  }
+
+  static expectation(transfer: Transfer): Expectation {
     const { source, amount } = transfer;
     const wallet = Desk.address(source.address);
     const exact = Desk.exactDebit(transfer);
-    const expect: CoSignExpectation = {
-      debit: TOKENS[source.token] ? { token: source.token, amount, from: wallet, address: Desk.paysTo(transfer) } : undefined,
+    const token = Desk.SPENDABLE.has(source.token) ? (source.token as WalletToken) : undefined;
+    const expect: Expectation = {
+      debit: { token, from: wallet, address: Desk.paysTo(transfer), ...(exact ? { amount } : {}) },
       intent: !exact && wallet ? { smartWallet: wallet } : undefined,
       allow: exact ? ['debit'] : undefined,
     };
@@ -233,21 +288,31 @@ export class Desk {
             fromAmount: amount,
             fromCurrency: quote.fromCurrency,
             toCurrency: quote.toCurrency,
-            minToAmount: quote.minimumToAmount ?? quote.toAmount,
-            maxFeeAmount: quote.feeAmount,
+            minToAmount: quote.minToAmount ?? quote.toAmount,
+            maxFeeAmount: quote.feeAmount ?? undefined,
           };
       return expect;
     }
     const { estimate } = transfer;
     expect.quote = {
       fromAmount: amount,
-      sourceAccount: source.kind === 'main' ? (source.ref as AccountKey) : undefined,
-      toAmount: estimate ? undefined : amount,
       toCurrency: estimate?.toCurrency,
       minToAmount: estimate?.toAmount,
-      maxFeeAmount: estimate ? Desk.fees(estimate) : '0',
+      maxFeeAmount: estimate ? Desk.fees(estimate) : undefined,
     };
     return expect;
+  }
+
+  static row(
+    account: { id: string; account: string; assetCode: string; balance: number; address: string | null; label: string | null },
+    wallet: string | null,
+  ): AccountRow {
+    const [kind, token = account.assetCode] = account.account.split('/');
+    const resolved = Desk.KINDS[kind ?? ''] ?? 'external';
+    const ref = resolved === 'main' ? (token as WalletToken) : resolved === 'bank' ? `FDIC_${token}` : account.id;
+    const label =
+      resolved === 'main' ? 'Main account' : resolved === 'bank' ? 'Bank balance' : account.label || (resolved === 'sub' ? 'Sub account' : 'External account');
+    return { ref, kind: resolved, token, label, address: resolved === 'main' ? wallet : account.address, balance: String(account.balance) };
   }
 
   get production(): boolean {
@@ -255,7 +320,7 @@ export class Desk {
   }
 
   get email(): string {
-    return this.hevn.session.email;
+    return this.identity;
   }
 
   get host(): string {
@@ -272,193 +337,305 @@ export class Desk {
     ];
   }
 
-  async holdings(): Promise<Holdings> {
-    const { own } = this.hevn;
-    const [profile, balance, listed] = await Promise.all([
-      own.profile(),
-      own.balance(),
-      this.pages((cursor) => own.accounts.list({ limit: Desk.PAGE, cursor })),
-    ]);
-    const wallet = profile.baseSmartWallet ?? balance.baseSmartWallet ?? null;
-    const main: AccountRow[] = balance.accounts
-      .filter((entry) => !entry.accountId)
-      .map((entry) => ({
-        ref: entry.account,
-        kind: 'main',
-        token: entry.account,
-        label: 'Main account',
-        address: wallet,
-        balance: entry.balance,
-        usd: entry.usdValue,
-      }));
-    const rest: AccountRow[] = listed.items.map((account) => ({
-      ref: account.accountId,
-      kind: account.kind,
-      token: account.asset,
-      label: account.label || 'Sub account',
-      address: account.address,
-      balance: account.balance,
-      usd: balance.accounts.find((entry) => entry.accountId === account.accountId)?.usdValue,
-    }));
-    return { profile, totalUsd: balance.totalUsd, accounts: [...main, ...rest], truncated: listed.truncated };
+  static profile(user: User, wallet: string | null): Profile {
+    return {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      status: user.verifiedAt ? 'verified' : 'unverified',
+      baseSmartWallet: wallet,
+      verifiedAt: user.verifiedAt,
+      transferPolicy: (user.transferPolicy as Record<string, unknown> | null | undefined) ?? null,
+    };
   }
 
-  contacts(): Promise<Listing<Contact>> {
-    return this.pages((cursor) => this.hevn.own.contacts.list({ limit: Desk.PAGE, cursor }));
+  async profile(): Promise<Profile> {
+    const { own } = this.hevn;
+    const [user, balance] = await Promise.all([own.profile<User>(), own.balance()]);
+    this.identity = user.email;
+    return Desk.profile(user, balance.wallets?.find((entry) => entry.walletType === 'base-aa-wallet')?.accountId ?? null);
+  }
+
+  async kyb(): Promise<KybView> {
+    const read = await this.hevn.own.kyb.read<{ kybStatus?: string; missingFields?: string[]; application?: KybView['application'] }>();
+    return { status: read.kybStatus, missing: read.missingFields, application: read.application ?? null };
+  }
+
+  async holdings(): Promise<Holdings> {
+    const { own } = this.hevn;
+    const [user, balance] = await Promise.all([own.profile<User>(), own.balance()]);
+    const wallet = balance.wallets?.find((entry) => entry.walletType === 'base-aa-wallet')?.accountId ?? null;
+    this.identity = user.email;
+    const accounts = balance.accounts.map((account) => {
+      const row = Desk.row(account, wallet);
+      const usd = balance.wallets?.filter((entry) => entry.walletType === 'base-aa-wallet' && entry.balanceByToken[row.token] !== undefined);
+      return row.kind === 'main' && usd?.length ? { ...row, usd: String(usd.reduce((sum, entry) => sum + entry.balanceUsd, 0)) } : row;
+    });
+    const rates = new Map(
+      accounts.filter((row) => row.usd !== undefined && Number(row.balance) > 0).map((row) => [row.token, Number(row.usd) / Number(row.balance)] as const),
+    );
+    const usdOf = (row: AccountRow) => {
+      if (row.usd !== undefined) return String(row.usd);
+      if (row.token === 'USDC' || row.token === 'USD') return row.balance;
+      const rate = rates.get(row.token);
+      return rate === undefined ? '0' : (Number(row.balance) * rate).toFixed(2);
+    };
+    const totalUsd = Money.sum(accounts.map(usdOf));
+    return { profile: Desk.profile(user, wallet), totalUsd, accounts, truncated: false };
+  }
+
+  async activity(account?: AccountRow, limit = Desk.PAGE): Promise<Transaction[]> {
+    const accountId = account && (account.kind === 'sub' || account.kind === 'external') ? account.ref : undefined;
+    return (await this.hevn.own.transactions.list({ limit, offset: 0, accountId })).transactions;
+  }
+
+  async contacts(): Promise<Listing<Contact>> {
+    const items: Contact[] = [];
+    for (let page = 0; page < Desk.MAX_PAGES; page += 1) {
+      const { contacts, total } = await this.hevn.own.contacts.list({ limit: Desk.PAGE, offset: page * Desk.PAGE });
+      items.push(...contacts);
+      if (contacts.length < Desk.PAGE || items.length >= total) return { items, truncated: false };
+    }
+    return { items, truncated: true };
+  }
+
+  async routes(contact: Contact, amount: string): Promise<{ capabilities: ContactCapabilities; options: RouteOption[] }> {
+    const capabilities = await this.hevn.own.payouts.capabilities(contact.id, { amount });
+    const required = (rules: unknown) => (rules as { required?: boolean } | null | undefined)?.required === true;
+    const options = capabilities.options.map(
+      (option): RouteOption => ({
+        ...option,
+        bankId: option.bankAccountId ?? undefined,
+        method: String(option.method ?? 'transfer'),
+        currency: String(option.currency ?? ''),
+        minAmount: Number(option.minAmount ?? 0),
+        maxAmount: option.maxAmount == null ? null : Number(option.maxAmount),
+        memoRequired: required(option.memo),
+        purposeRequired: required(option.purpose),
+        documentsRequired: required(option.documents),
+        blockers: (option.blockers as RouteOption['blockers']) ?? [],
+      }),
+    );
+    return { capabilities, options };
   }
 
   async banks(account: AccountRow): Promise<Rail[]> {
-    const { banks } = this.hevn.own;
-    const catalog = (await banks.list()).rails.filter((rail) => !rail.accountId);
-    if (account.kind === 'main') return catalog.filter((rail) => rail.supportedAccounts.includes(account.ref as AccountKey));
-    const accountId = account.ref as AccountId;
-    const opened = (await banks.list({ accountId })).rails;
-    const offered = catalog.filter(
-      (rail) => rail.supportedAccounts.includes(account.token as AccountKey) && !opened.some((mine) => mine.product === rail.product),
-    );
-    return [...opened, ...offered.map((rail): Rail => ({ ...rail, opened: false, status: null, id: null, accountId, requisites: null, blockers: [] }))];
+    const { banks, allOptions } = await this.hevn.own.banks.list();
+    const accountId = account.kind === 'main' ? null : account.ref;
+    const supported = (bank: Bank) => ((bank.supportedAccounts as string[] | undefined) ?? []).includes(account.token);
+    const opened = banks
+      .filter((bank) => (bank.accountId ?? null) === accountId)
+      .map((bank): Rail => ({ ...bank, opened: true, supportedAccounts: (bank.supportedAccounts as string[]) ?? [] }));
+    const offered = allOptions
+      .filter((bank) => (account.kind === 'main' || supported(bank)) && !opened.some((mine) => mine.product === bank.product))
+      .map(
+        (bank): Rail => ({
+          ...bank,
+          opened: false,
+          status: 'not requested',
+          id: null,
+          accountId,
+          requisites: null,
+          blockers: [],
+          supportedAccounts: (bank.supportedAccounts as string[]) ?? [],
+        }),
+      );
+    return [...opened, ...offered];
   }
 
-  requestBankDetails(account: AccountRow, product: string, idempotencyKey: string): Promise<Rail> {
-    const accountId = account.kind === 'main' ? undefined : (account.ref as AccountId);
-    return this.hevn.own.banks.open({ product, accountId }, { idempotencyKey });
+  async requestBankDetails(account: AccountRow, product: string): Promise<Rail> {
+    const accountId = account.kind === 'main' ? undefined : account.ref;
+    const requested = await this.hevn.own.banks.open({ product, accountId });
+    const bank = requested.bank;
+    const base =
+      bank ??
+      ({
+        id: null,
+        product,
+        rail: product,
+        currency: '',
+        method: '',
+        status: 'preparing',
+        accountId: accountId ?? null,
+        requisites: null,
+        feeBps: '0',
+        blockers: [],
+      } as Bank);
+    return {
+      ...base,
+      blockers: requested.blockers.length ? requested.blockers : base.blockers,
+      opened: true,
+      supportedAccounts: (base.supportedAccounts as string[]) ?? [],
+    };
   }
 
   async price(request: TransferRequest): Promise<Transfer> {
     const { own } = this.hevn;
     if (request.kind === 'move') {
-      const { quote } = await own.swaps.preview({ sourceAccount: request.source.ref, destinationAccount: request.destination.ref, amount: request.amount });
+      const quote = await own.swaps.quote({
+        from: Desk.side(request.source),
+        to: Desk.side(request.destination),
+        fromToken: request.source.kind === 'main' ? (request.source.token as WalletToken) : undefined,
+        toToken: request.destination.kind === 'main' ? (request.destination.token as WalletToken) : undefined,
+        amount: Number(request.amount),
+      });
       return { ...request, quote };
     }
     if (Desk.paysTo(request)) return request;
     if (!request.option) throw new Error('This recipient has no payment method to price');
-    return { ...request, estimate: await own.payouts.preview(request.option.method, request.amount) };
+    const estimate = await own.payouts.estimate({
+      amount: Number(request.amount),
+      rail: String(request.option.rail ?? request.option.method),
+      sourceAccount: request.source.kind === 'main' ? (request.source.token as WalletToken) : undefined,
+    });
+    return {
+      ...request,
+      estimate: {
+        feeAmount: estimate.fee == null ? null : String(estimate.fee),
+        fixedFee: estimate.fixedFee == null ? null : String(estimate.fixedFee),
+        toAmount: String(estimate.amountTo),
+        toCurrency: estimate.currencyTo,
+      },
+    };
+  }
+
+  static swapInput(transfer: Extract<Transfer, { kind: 'move' }>): SwapQuoteInput {
+    const { source, destination, amount } = transfer;
+    return {
+      from: Desk.side(source),
+      to: Desk.side(destination),
+      fromToken: source.kind === 'main' ? (source.token as WalletToken) : undefined,
+      toToken: destination.kind === 'main' ? (destination.token as WalletToken) : undefined,
+      amount: Number(amount),
+    };
+  }
+
+  private async book(transfer: Transfer, expect: Expectation): Promise<Booked> {
+    const { own, verifier } = this.hevn;
+    if (transfer.kind === 'move') {
+      const input = Desk.swapInput(transfer);
+      return { kind: 'move', input, ...(await own.swaps.book(input, expect)) };
+    }
+    const { quote, submission } = await own.payouts.book({
+      contactId: transfer.contact.id,
+      amount: Number(transfer.amount),
+      sourceAccount: transfer.source.kind === 'main' ? (transfer.source.token as WalletToken) : transfer.source.ref,
+      bankAccountId: transfer.bank?.bankId || undefined,
+      paymentReference: transfer.paymentReference || undefined,
+      purpose: transfer.purpose || undefined,
+    });
+    if (expect.quote) verifier.quote(quote, expect.quote);
+    return { kind: 'payout', quote, submission };
   }
 
   async send(order: Order): Promise<SendResult> {
     const { own } = this.hevn;
     const { transfer, idempotencyKey } = order;
-    const { source, amount } = transfer;
     const expect = Desk.expectation(transfer);
-    const options = { idempotencyKey, deadlineMs: this.confirmDeadlineMs };
-    const before = this.#confirms;
+    const options = { deadlineMs: this.confirmDeadlineMs, attempts: 1 };
+    const before = this.#submits;
     this.pending = order;
     try {
-      const { prepared, receipt } =
-        transfer.kind === 'move'
-          ? await own.swaps.send({ sourceAccount: source.ref, destinationAccount: transfer.destination.ref, amount }, expect, options)
-          : await own.payouts.send(
-              {
-                contactId: transfer.contact.id,
-                amount,
-                sourceAccount: source.ref,
-                bankId: transfer.bank?.bankId,
-                paymentReference: transfer.paymentReference || undefined,
-                purpose: transfer.purpose || undefined,
-              },
+      let booked = this.#booked.get(idempotencyKey);
+      if (!booked) {
+        booked = await this.book(transfer, expect);
+        this.#booked.set(idempotencyKey, booked);
+      }
+      const { quote, submission, receipt } =
+        booked.kind === 'move'
+          ? await own.swaps.fund(booked.input, booked.quote, booked.submission, expect, options)
+          : await own.payouts.fund(
+              booked.quote,
+              booked.submission,
+              transfer.source.kind === 'main' ? (transfer.source.token as WalletToken) : transfer.source.ref,
               expect,
               options,
             );
       const earlier = this.signed.has(idempotencyKey);
-      if (this.#confirms > before) this.signed.add(idempotencyKey);
+      const submitted = this.#submits > before;
+      if (submitted) this.signed.add(idempotencyKey);
+      const signedAs = submission.executionContract?.mode === 'deposit_address' ? 'debit' : 'intent';
       const sent: Sent = {
         kind: transfer.kind,
-        id: prepared.id,
-        status: receipt.status,
-        authorization: (prepared.approval && prepared.authorization) || (earlier ? 'earlier' : 'none'),
-        transactionHash: receipt.transactionHash,
-        failure: receipt.failure?.code,
+        id: quote.quoteId,
+        status: Desk.state(receipt.status),
+        authorization: receipt.status === 'proposed' ? 'proposed' : submitted ? signedAs : earlier ? 'earlier' : 'none',
+        transactionHash: receipt.transfer?.destinationTxHash ?? receipt.transfer?.originTxHash ?? receipt.userOperationHash ?? null,
+        failure: receipt.transfer?.errorMessage ?? null,
       };
-      if (sent.authorization === 'none' && expect.quote) {
-        try {
-          this.hevn.verifier.quote(prepared.quote, { fromAmount: expect.quote.fromAmount, sourceAccount: expect.quote.sourceAccount });
-        } catch (error) {
-          sent.mismatch = error instanceof Error ? error.message.replace(' Nothing was signed.', '') : String(error);
-        }
-      }
+      this.#booked.delete(idempotencyKey);
       this.pending = null;
       return { outcome: 'done', sent };
     } catch (error) {
-      if (this.#confirms > before) this.signed.add(idempotencyKey);
+      if (this.#submits > before) this.signed.add(idempotencyKey);
       if (!this.signed.has(idempotencyKey)) {
+        if (error instanceof HevnApiError && (error.code === 'quote_expired' || error.status === 410)) this.#booked.delete(idempotencyKey);
         this.pending = null;
         return { outcome: 'unsigned', error };
-      }
-      if (error instanceof HevnApiError && error.code === 'already_funded') {
-        this.pending = null;
-        const id = String(error.details.payoutId ?? error.details.swapId ?? '');
-        return {
-          outcome: 'done',
-          sent: {
-            kind: transfer.kind,
-            id,
-            status: 'settled',
-            authorization: 'earlier',
-            transactionHash: (error.details.transactionHash as string | undefined) ?? null,
-          },
-        };
       }
       return { outcome: 'unknown', error };
     }
   }
 
   async track(sent: Sent): Promise<Sent> {
-    const { own } = this.hevn;
-    const read = sent.kind === 'move' ? await own.swaps.get(sent.id) : await own.payouts.get(sent.id);
-    const status = read.status === 'awaitingSignature' ? sent.status : read.status;
-    return { ...sent, status, transactionHash: read.transactionHash ?? sent.transactionHash, failure: read.failure?.code ?? sent.failure };
+    const read = await this.hevn.own.payouts.status(sent.id);
+    return {
+      ...sent,
+      status: Desk.state(read.status),
+      transactionHash: read.destinationTxHash ?? read.originTxHash ?? sent.transactionHash,
+      failure: read.errorMessage ?? sent.failure,
+    };
   }
 
-  async payin(draft: PayinDraft, idempotencyKey: string): Promise<PayinTicket> {
+  async payin(draft: PayinDraft): Promise<PayinTicket> {
     const { payins } = this.hevn.own;
-    const payin = await payins.create(
-      { amount: draft.amount, currency: draft.currency, rail: draft.rail, originChainId: draft.originChainId, destinationAccount: draft.destination.ref },
-      { idempotencyKey },
-    );
-    const instructions = await payins.instructions(payin.id, {}, { idempotencyKey: `${idempotencyKey}:instructions` });
-    return { payin, instructions };
+    const destination = draft.destination.kind === 'main' ? (draft.destination.token as WalletToken) : draft.destination.ref;
+    const quote = await payins.quote({
+      amount: Number(draft.amount),
+      currency: draft.currency,
+      rail: draft.rail,
+      originChainId: draft.originChainId,
+      destinationAccount: destination,
+    });
+    const submitted = await payins.submit(quote.quoteId);
+    const contract = submitted.executionContract;
+    const instructions = submitted.paymentInstructions ?? {
+      kind: 'deposit_address',
+      amount: contract?.depositAmount ?? String(quote.fromAmount),
+      currency: contract?.depositToken ?? quote.fromCurrency,
+      paymentReference: null,
+      singleUse: true,
+      expiresAt: quote.expiresAt,
+      requisites: null,
+      qrPayload: null,
+      url: null,
+      message: null,
+    };
+    return {
+      payin: { id: quote.quoteId, status: submitted.status, quote },
+      instructions: { ...instructions, address: contract?.depositAddress ?? null, chainId: draft.originChainId ?? null, memo: contract?.depositMemo ?? null },
+    };
   }
 
   verify(): Promise<unknown> {
     return this.sandbox().kybStatus({ status: 'approved' });
   }
 
-  faucet(account: AccountRow, amount: MoneyAmount, idempotencyKey: string): Promise<SandboxCredit> {
-    const input = account.kind === 'main' ? { amount, token: account.ref as 'USDC' | 'EURC' | 'RD' } : { amount, accountId: account.ref as AccountId };
-    return this.settled(() => this.sandbox().deposit(input, { idempotencyKey }));
+  faucet(account: AccountRow, amount: MoneyAmount, idempotencyKey: string): Promise<SandboxTransfer> {
+    const input = account.kind === 'main' ? { amount, token: account.token as WalletToken } : { amount, accountId: account.ref };
+    return this.sandbox().faucet(input, { idempotencyKey });
   }
 
-  wire(bankId: string, input: { amount: MoneyAmount; remitter: string; paymentReference: string }, idempotencyKey: string): Promise<SandboxCredit> {
-    return this.settled(() => this.sandbox().deposit({ bankId, ...input }, { idempotencyKey }));
+  wire(bankId: string, input: { amount: MoneyAmount; remitter: string; paymentReference: string }, idempotencyKey: string): Promise<SandboxTransfer> {
+    return this.sandbox().deposit({ bankId, ...input }, { idempotencyKey });
   }
 
-  completePayin(payinId: string, idempotencyKey: string): Promise<SandboxCredit> {
-    return this.settled(() => this.sandbox().completePayin(payinId, {}, { idempotencyKey }));
+  completePayin(quoteId: string): Promise<SandboxTransfer> {
+    return this.sandbox().completePayin(quoteId);
   }
 
   private sandbox() {
     if (this.production) throw new Error('Sandbox tools do not exist in production');
     return this.hevn.own.sandbox;
-  }
-
-  private async settled(send: () => Promise<SandboxCredit>): Promise<SandboxCredit> {
-    const until = Date.now() + 90_000;
-    for (let delay = 1_000; ; delay = Math.min(delay * 2, 8_000)) {
-      const credit = await send();
-      if (credit.status !== 'submitted' || Date.now() > until) return credit;
-      await new Promise((wake) => setTimeout(wake, delay));
-    }
-  }
-
-  private async pages<Item>(read: (cursor?: string) => Promise<Page<Item>>): Promise<Listing<Item>> {
-    const items: Item[] = [];
-    let cursor: string | undefined;
-    for (let page = 0; page < Desk.MAX_PAGES; page += 1) {
-      const answer = await read(cursor);
-      items.push(...answer.items);
-      cursor = answer.nextCursor ?? undefined;
-      if (!cursor) return { items, truncated: false };
-    }
-    return { items, truncated: true };
   }
 }

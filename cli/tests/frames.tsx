@@ -47,7 +47,7 @@ export class Frames {
     save('11-receipt', send);
     send.close();
 
-    const unknown = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.confirms.push('drop') });
+    const unknown = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.submits.push('drop') });
     await unknown.toSigning([enter, down, down], '25');
     await unknown.press(enter);
     await unknown.wait(200);
@@ -79,7 +79,7 @@ export class Frames {
     save('11e-receipt-submitted-still-settling', slow);
     slow.close();
 
-    const quitting = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.confirms.push('drop') });
+    const quitting = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.submits.push('drop') });
     await quitting.toSigning([enter, down, down], '25');
     await quitting.press(enter);
     await quitting.wait(250);

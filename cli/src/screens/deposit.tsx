@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { useState } from 'react';
 import { Box, Text } from 'ink';
-import type { Rail } from '@hevn/dapi-sdk';
+import type { Rail } from '../desk.ts';
 
 import { Form, Load, Select, Submit, type Choice } from '../controls.tsx';
 import { Amount, type AccountRow, type PayinDraft, type PayinTicket } from '../desk.ts';
@@ -107,7 +107,7 @@ function Receive({ account, onBack }: { account: AccountRow; onBack: () => void 
                 .map((rail) => ({
                   value: rail.product,
                   label: `${rail.product.toUpperCase()} · ${rail.method} · ${rail.currency}`,
-                  hint: `fee ${rail.feeBps / 100}%`,
+                  hint: `fee ${Number(rail.feeBps) / 100}%`,
                 }))}
               onSelect={(product) => setView({ mode: 'requesting', product, idempotencyKey: randomUUID() })}
               onCancel={home}
@@ -123,7 +123,7 @@ function Receive({ account, onBack }: { account: AccountRow; onBack: () => void 
       <Card title="Request bank details">
         <Submit
           label={`Requesting ${view.product.toUpperCase()} details`}
-          run={() => desk.requestBankDetails(account, view.product, view.idempotencyKey)}
+          run={() => desk.requestBankDetails(account, view.product)}
           onDone={(rail) => {
             toast(
               rail.blockers.length ? 'warn' : 'ok',
@@ -147,7 +147,9 @@ function Receive({ account, onBack }: { account: AccountRow; onBack: () => void 
             Routes.choices(
               account,
               await desk.banks(account),
-              (await desk.hevn.catalog.chains()).chains.filter((chain) => !chain.settlement),
+              (await desk.hevn.catalog.chains()).chains
+                .filter((chain) => !chain.settlement)
+                .map((chain) => ({ chain: String(chain.chain ?? chain.id ?? ''), name: String(chain.name ?? chain.chain ?? '') })),
             )
           }
           lines={3}
@@ -180,12 +182,7 @@ function Receive({ account, onBack }: { account: AccountRow; onBack: () => void 
   if (view.mode === 'quoting') {
     return (
       <Card title="Incoming transfer">
-        <Submit
-          label="Pricing the transfer"
-          run={() => desk.payin(view.draft, view.idempotencyKey)}
-          onDone={(ticket) => setView({ mode: 'ticket', ticket })}
-          onCancel={home}
-        />
+        <Submit label="Pricing the transfer" run={() => desk.payin(view.draft)} onDone={(ticket) => setView({ mode: 'ticket', ticket })} onCancel={home} />
       </Card>
     );
   }
@@ -194,9 +191,9 @@ function Receive({ account, onBack }: { account: AccountRow; onBack: () => void 
       <Card title="Sandbox · simulate arrival">
         <Submit
           label="Playing the payer's transfer"
-          run={() => desk.completePayin(view.ticket.payin.id, view.idempotencyKey)}
+          run={() => desk.completePayin(view.ticket.payin.id)}
           onDone={(credit) => {
-            toast('ok', `Sandbox credited ${Money.show(credit.credited ?? credit.amount)} ${credit.token}`);
+            toast('ok', `Sandbox credited ${Money.show(credit.amount)} ${credit.currency}`);
             home();
           }}
           onCancel={() => setView({ mode: 'ticket', ticket: view.ticket })}
@@ -209,13 +206,13 @@ function Receive({ account, onBack }: { account: AccountRow; onBack: () => void 
     return (
       <Card title="Payment instructions" aside={<StatusPill status={payin.status} />} tone="accent">
         <Field label="Send">{`${Money.show(instructions.amount)} ${instructions.currency}`}</Field>
-        <Field label="Arrives">{`${Money.show(payin.quote.settlementAmount)} ${account.token}`}</Field>
+        <Field label="Arrives">{`${Money.show(payin.quote.toAmount)} ${payin.quote.toCurrency}`}</Field>
         {payin.quote.feeAmount ? <Field label="Fee">{`${Money.show(payin.quote.feeAmount)} ${payin.quote.feeCurrency ?? ''}`}</Field> : null}
         {instructions.address ? <Field label="To address">{instructions.address}</Field> : null}
         {instructions.chainId ? <Field label="Network">{instructions.chainId}</Field> : null}
         {instructions.memo ? <Field label="Memo">{instructions.memo}</Field> : null}
-        {instructions.requisites?.bankName ? <Field label="Bank">{instructions.requisites.bankName}</Field> : null}
-        {Object.entries(instructions.requisites?.fields ?? {})
+        {instructions.requisites?.bankName ? <Field label="Bank">{String(instructions.requisites.bankName)}</Field> : null}
+        {Object.entries((instructions.requisites?.fields as Record<string, unknown> | undefined) ?? {})
           .filter(([, value]) => typeof value === 'string' && value)
           .map(([name, value]) => (
             <Field key={name} label={Format.words(name)}>

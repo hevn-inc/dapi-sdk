@@ -1,6 +1,6 @@
-import { Decimal, DeveloperKey, ENVIRONMENTS, IntentVerifier, type Environment, type Fetch } from '@hevn/dapi-sdk';
+import { Decimal, ENVIRONMENTS, SigningKey, TOKENS, type Environment, type Fetch, type Hex } from '@hevn/dapi-sdk';
 
-import { DIGEST, approval, debit, payload, signed } from '../../_tests/fixtures.ts';
+import { messagePayload, operation, prepared } from '../../_tests/fixtures.ts';
 import { Desk } from '../src/desk.ts';
 import { Money } from '../src/money.ts';
 
@@ -26,13 +26,14 @@ type Handler = (call: DemoCall, match: RegExpMatchArray) => Answer;
 
 interface DemoPayment {
   id: string;
-  kind: 'payouts' | 'swaps';
-  terms: string;
+  kind: 'payouts' | 'moves';
   source: string;
   destination?: string;
   amount: string;
+  token: string;
+  depositAddress: string;
   counterparty: string;
-  status: 'awaitingSignature' | 'submitted' | 'settled';
+  status: 'quoted' | 'submitted' | 'funded' | 'confirmed';
   reads: number;
   transactionHash: string;
 }
@@ -45,15 +46,17 @@ export class DemoBackend {
 
   readonly calls: DemoCall[] = [];
   readonly script: {
-    opens: Answer[];
-    confirms: (Answer | 'drop' | 'lost')[];
-    previews: Answer[];
-    authorization?: 'debit' | 'intent' | 'none';
+    quotes: Answer[];
+    prepares: Answer[];
+    submits: (Answer | 'drop' | 'lost')[];
+    estimates: Answer[];
+    mode?: 'deposit_address' | 'message_signature' | 'transaction';
     debitAmount?: string;
     quoteAmount?: string;
     capabilityBank?: string | null;
     banks: Answer[];
-  } = { opens: [], confirms: [], previews: [], banks: [] };
+    accounts: Answer[];
+  } = { quotes: [], prepares: [], submits: [], estimates: [], banks: [], accounts: [] };
   readonly environment: Environment;
   readonly now: () => number;
   readonly main: Record<string, string> = { USDC: '48210.55', EURC: '9120.00', RD: '2500.00' };
@@ -129,8 +132,8 @@ export class DemoBackend {
   static desk(options: DemoOptions = {}): { desk: Desk; backend: DemoBackend } {
     const backend = new DemoBackend(options);
     const desk = new Desk({
-      key: DeveloperKey.generate(),
-      email: DemoBackend.EMAIL,
+      apiKey: 'demo-api-key',
+      signingKey: SigningKey.generate(),
       environment: backend.environment,
       fetch: backend.fetch,
       now: backend.now,
@@ -145,23 +148,23 @@ export class DemoBackend {
     const headers = (init?.headers ?? {}) as Record<string, string>;
     const call: DemoCall = {
       method: init?.method ?? 'GET',
-      path: url.pathname.replace('/dapi/v1', '') + url.search,
+      path: url.pathname.replace('/api/v1', '') + url.search,
       body: init?.body ? JSON.parse(String(init.body)) : null,
       idempotencyKey: headers['idempotency-key'],
     };
     this.calls.push(call);
     if (this.options.delayMs) await new Promise((wake) => setTimeout(wake, this.options.delayMs));
     for (const [method, pattern, handler] of this.routes) {
-      const match = call.method === method ? url.pathname.replace('/dapi/v1', '').match(pattern) : null;
+      const match = call.method === method ? url.pathname.replace('/api/v1', '').match(pattern) : null;
       if (!match) continue;
       const [status, body] = handler(call, match);
-      return new Response(JSON.stringify(body), { status });
+      return new Response(status === 204 ? null : JSON.stringify(body), { status });
     }
     return new Response(JSON.stringify(DemoBackend.refusal('not_found', `No demo route for ${call.method} ${call.path}`)), { status: 404 });
   };
 
-  static refusal(code: string, message: string) {
-    return { error: { code, message } };
+  static refusal(code: string, message: string, details: Record<string, unknown> = {}) {
+    return { error: { code, message, details } };
   }
 
   sent(path: string): DemoCall[] {
@@ -169,15 +172,26 @@ export class DemoBackend {
   }
 
   balanceOf(ref: string): string {
-    return String(this.subs.find((account) => account.accountId === ref)?.balance ?? this.main[ref] ?? '0');
+    return Number(this.subs.find((account) => account.id === ref)?.balance ?? this.main[ref] ?? 0).toFixed(2);
   }
 
-  private sub(accountId: string, label: string, asset: string, balance: string, address: string) {
+  private sub(id: string, label: string, asset: string, balance: string, address: string) {
     const stamp = new Date(this.now() - 5 * DemoBackend.HOUR).toISOString();
-    return { accountId, kind: 'sub', asset, chain: 'base', address, label, balance, syncedAt: stamp, createdAt: stamp };
+    return {
+      id,
+      userId: 'u_acme',
+      account: `sub/${asset}`,
+      assetCode: asset,
+      chain: 'base',
+      address,
+      label,
+      balance: Number(balance),
+      isActive: true,
+      syncedAt: stamp,
+    };
   }
 
-  private row(type: string, isIncome: boolean, amount: string, counterparty: string, createdAt: string, status: string, accountId?: string) {
+  private row(type: string, isIncome: boolean, amount: string, name: string, time: string, status: string, accountId?: string) {
     this.#serial += 1;
     return {
       id: `tx_${String(this.#serial).padStart(4, '0')}`,
@@ -186,165 +200,237 @@ export class DemoBackend {
       isIncome,
       from: { amount, currency: 'USDC' },
       to: { amount, currency: 'USDC' },
-      counterparty,
+      name,
       paymentReference: type === 'payout' ? 'INV-2291' : null,
       txHash: status === 'success' ? `0x${'ab12cd34'.repeat(8)}` : null,
       hasAttachments: false,
       accountId: accountId ?? null,
-      createdAt,
+      time,
     };
   }
 
   private shift(ref: string, amount: string): void {
-    const account = this.subs.find((row) => row.accountId === ref);
-    if (account) account.balance = Money.sum([String(account.balance), amount]);
+    const account = this.subs.find((row) => row.id === ref);
+    if (account) account.balance = Number(Money.sum([String(account.balance), amount]));
     else this.main[ref] = Money.sum([this.main[ref] ?? '0', amount]);
   }
 
-  private walletOf(ref: string): `0x${string}` {
-    return String(this.subs.find((account) => account.accountId === ref)?.address ?? DemoBackend.WALLET) as `0x${string}`;
+  private side(ref: unknown): string {
+    return ref === undefined || ref === null || ref === 'hevn' ? 'USDC' : String(ref);
+  }
+
+  private walletOf(ref: string): Hex {
+    return String(this.subs.find((account) => account.id === ref)?.address ?? DemoBackend.WALLET) as Hex;
   }
 
   private tokenOf(ref: string): string {
-    return String(this.subs.find((account) => account.accountId === ref)?.asset ?? ref);
+    return String(this.subs.find((account) => account.id === ref)?.assetCode ?? ref);
   }
 
-  private rails(accountId?: string) {
-    const rail = (product: string, method: string, currency: string, opened: boolean, fields: Record<string, string>, bankName: string) => ({
+  private bank(product: string, method: string, currency: string, opened: boolean, fields: Record<string, string>, bankName: string, accountId?: string) {
+    return {
       product,
       rail: method,
       currency,
       railCurrency: 'USDC',
       method,
-      opened,
-      status: opened ? (this.verified ? 'active' : 'preparing') : null,
-      feeBps: 25,
+      status: opened ? (this.verified ? 'active' : 'preparing') : 'not requested',
+      feeBps: '25',
       supportedAccounts: ['USDC'],
+      supportedMethods: [method],
       id: opened ? `bnk_${product}${accountId ?? ''}` : null,
       accountId: accountId ?? null,
       requisites:
-        opened && this.verified
-          ? { fields, holder: { businessName: 'Acme Treasury Ltd' }, bankName, paymentReference: accountId ? 'ACME-1042' : null, state: 'active' }
-          : null,
-      blockers: opened && !this.verified ? [{ code: 'kyb_required', field: 'kyb', message: 'The account is not verified yet' }] : [],
-    });
-    return [
-      rail('us', 'ach', 'USD', !accountId || accountId === 'acc_inv1042', { accountNumber: '9800417265', routingNumber: '084106768' }, 'Example Bank N.A.'),
-      rail('eu', 'sepa', 'EUR', !accountId, { iban: 'MT29CFTE28004000000000005634364', bic: 'CFTEMTM1' }, 'Example Bank Europe'),
-      rail('uk', 'ukfps', 'GBP', false, {}, ''),
-    ];
-  }
-
-  private swapQuote(source: string, destination: string, amount: string) {
-    const move = source.startsWith('acc_') || destination.startsWith('acc_');
-    const fee = move ? '0' : Money.portion(amount, 1, 1000);
-    return {
-      fromAmount: amount,
-      fromCurrency: this.tokenOf(source),
-      toAmount: Money.sum([amount, `-${fee}`]),
-      toCurrency: this.tokenOf(destination),
-      rate: '1',
-      feeAmount: fee,
-      feeCurrency: this.tokenOf(source),
-      minimumToAmount: move ? null : Money.sum([amount, `-${fee}`, `-${fee}`]),
-      estimated: !move,
+        opened && this.verified ? { fields, holder: { businessName: 'Acme Treasury Ltd' }, bankName, paymentReference: accountId ? 'ACME-1042' : null } : null,
+      blockers: opened && !this.verified ? [{ code: 'kyb_required', message: 'The account is not verified yet' }] : [],
     };
   }
 
-  private banks(accountId?: string | null): Answer {
-    if (accountId === undefined || accountId === null)
-      return [200, { rails: [...this.rails(), ...this.subs.flatMap((account) => this.rails(String(account.accountId)).filter((rail) => rail.opened))] }];
-    if (!this.subs.some((account) => account.accountId === accountId)) return [404, DemoBackend.refusal('account_not_found', 'No such account')];
-    return [200, { rails: this.rails(accountId).filter((rail) => rail.opened) }];
+  private catalog(accountId?: string) {
+    return [
+      this.bank(
+        'us',
+        'ach',
+        'USD',
+        !accountId || accountId === 'acc_inv1042',
+        { accountNumber: '9800417265', routingNumber: '084106768' },
+        'Example Bank N.A.',
+        accountId,
+      ),
+      this.bank('eu', 'sepa', 'EUR', !accountId, { iban: 'MT29CFTE28004000000000005634364', bic: 'CFTEMTM1' }, 'Example Bank Europe', accountId),
+      this.bank('uk', 'ukfps', 'GBP', false, {}, '', accountId),
+    ];
+  }
+
+  private banks(): Answer {
+    const opened = [...this.catalog(), ...this.subs.flatMap((account) => this.catalog(String(account.id)))].filter((bank) => bank.id);
+    return [
+      200,
+      { banks: opened, allOptions: this.catalog().map((bank) => ({ ...bank, id: null, status: 'not requested', requisites: null })), closedBanks: [] },
+    ];
   }
 
   private bankProblem(source: string, bankId: unknown): Answer | null {
-    if (!bankId) return [422, DemoBackend.refusal('payout_bank_required', 'bankId is required for a payout to a bank contact')];
-    const [, { rails }] = this.banks() as [number, { rails: ReturnType<DemoBackend['rails']> }];
-    const bank = rails.find((rail) => rail.id === bankId);
+    if (!bankId) return [422, DemoBackend.refusal('payout_bank_required', 'bankAccountId is required for a payout to a bank contact')];
+    const [, { banks }] = this.banks() as [number, { banks: ReturnType<DemoBackend['bank']>[] }];
+    const bank = banks.find((row) => row.id === bankId);
     if (!bank || bank.status !== 'active') return [400, DemoBackend.refusal('invalid_request', 'The bank account is unknown or not active')];
-    if ((bank.accountId ?? null) !== (source.startsWith('acc_') ? source : null))
+    if ((bank.accountId ?? null) !== (this.subs.some((account) => account.id === source) ? source : null))
       return [409, DemoBackend.refusal('payout_bank_mismatch', 'The bank account was opened on another account')];
     return null;
   }
 
-  private open(kind: 'payouts' | 'swaps', call: DemoCall): Answer {
-    const scripted = this.script.opens.shift();
+  private swapQuote(source: string, destination: string, amount: string, fromToken?: string, toToken?: string) {
+    const move = this.subs.some((account) => account.id === source || account.id === destination);
+    const fee = move ? '0' : Money.portion(amount, 1, 1000);
+    this.#serial += 1;
+    const quoteId = `mv_demo${this.#serial}`;
+    const from = fromToken ?? this.tokenOf(source);
+    const to = toToken ?? this.tokenOf(destination);
+    this.payments.set(quoteId, {
+      id: quoteId,
+      kind: 'moves',
+      source,
+      destination,
+      amount,
+      token: from,
+      depositAddress: move ? this.walletOf(destination) : DemoBackend.FUNDING,
+      counterparty: destination,
+      status: 'quoted',
+      reads: 0,
+      transactionHash: `0x${String(this.#serial).padStart(4, '0')}${'9e3b7a1c'.repeat(7)}5d2f`,
+    });
+    return {
+      quoteId,
+      fromAmount: Number(amount),
+      fromCurrency: from,
+      toAmount: Number(Money.sum([amount, `-${fee}`])),
+      toCurrency: to,
+      rate: 1,
+      feeAmount: Number(fee),
+      feeCurrency: from,
+      minToAmount: move ? null : Number(Money.sum([amount, `-${fee}`, `-${fee}`])),
+      expiresAt: new Date(this.now() + 120_000).toISOString(),
+      solver: move ? 'internal' : 'demo',
+      estimated: !move,
+      allQuotes: [],
+    };
+  }
+
+  private payoutQuote(call: DemoCall): Answer {
+    const scripted = this.script.quotes.shift();
     if (scripted) return scripted;
     const body = call.body ?? {};
-    const source = String(body.sourceAccount ?? 'USDC');
-    const destination = body.destinationAccount === undefined ? undefined : String(body.destinationAccount);
+    const source = this.side(body.sourceAccount);
     const amount = String(body.amount);
     const token = this.tokenOf(source);
     if (token !== 'USDC' && token !== 'EURC') return [409, DemoBackend.refusal('source_account_unsupported', `${token} cannot be spent in this demo`)];
     const contact = this.contacts.find((row) => row.id === body.contactId) as
-      | { name: string; bank?: { currency: string }; crypto?: { address: `0x${string}` } }
+      | { name: string; bank?: { currency: string }; crypto?: { address: string } }
       | undefined;
-    const refused = kind === 'payouts' && contact?.bank ? this.bankProblem(source, body.bankId) : null;
+    const refused = contact?.bank ? this.bankProblem(source, body.bankAccountId) : null;
     if (refused) return refused;
-    const swap = kind === 'swaps' && !source.startsWith('acc_') && !destination?.startsWith('acc_');
     this.#serial += 1;
-    const key = call.idempotencyKey ?? `auto-${this.#serial}`;
-    const terms = JSON.stringify([kind, source, destination, amount, body.contactId, body.bankId]);
-    const payment = this.payments.get(key) ?? {
-      id: `${kind === 'payouts' ? 'po' : 'sw'}_demo${this.#serial}`,
-      kind,
-      terms,
+    const quoteId = `po_demo${this.#serial}`;
+    this.payments.set(quoteId, {
+      id: quoteId,
+      kind: 'payouts',
       source,
-      destination,
       amount,
-      counterparty: contact?.name ?? destination ?? '',
-      status: 'awaitingSignature',
+      token,
+      depositAddress: contact?.crypto?.address ?? DemoBackend.FUNDING,
+      counterparty: contact?.name ?? '',
+      status: 'quoted',
       reads: 0,
       transactionHash: `0x${String(this.#serial).padStart(4, '0')}${'9e3b7a1c'.repeat(7)}5d2f`,
-    };
-    if (payment.terms !== terms) return [409, DemoBackend.refusal('idempotency_key_reused', 'This key already names another payment')];
-    this.payments.set(key, payment);
-    const quote =
-      kind === 'swaps'
-        ? this.swapQuote(source, destination ?? '', amount)
-        : {
-            fromAmount: this.script.quoteAmount ?? amount,
-            fromCurrency: token,
-            sourceAccount: source.startsWith('acc_') ? null : source,
-            toAmount: contact?.bank ? Money.sum([amount, '-1.50']) : amount,
-            toCurrency: contact?.bank?.currency ?? token,
-            feeAmount: contact?.bank ? '1.50' : '0',
-          };
-    const authorization = this.script.authorization ?? (swap ? 'intent' : 'debit');
-    const shared = {
-      id: payment.id,
-      kind: contact?.bank ? 'fiat' : 'onchain',
-      idempotencyKey: key,
-      quote,
-      contact: null,
-      sourceAccount: source,
-      destinationAccount: destination,
-    };
-    if (authorization === 'none' && payment.status === 'awaitingSignature') this.fund(payment, 'settled');
-    if (payment.status !== 'awaitingSignature') return [200, { ...shared, status: payment.status, approval: null, debit: null, intent: null }];
-    const to = kind === 'swaps' ? (swap ? DemoBackend.FUNDING : this.walletOf(destination ?? '')) : (contact?.crypto?.address ?? DemoBackend.FUNDING);
-    const expiry = this.now() + 100_000;
-    const described = {
-      ...debit({ from: this.walletOf(source), to, token, amountAtomic: Decimal.toUnits(this.script.debitAmount ?? amount, 6) }),
-      amount: this.script.debitAmount ?? amount,
-    };
-    const signable =
-      authorization === 'debit'
-        ? { ...signed(described, { expiry }), intent: null }
-        : {
-            approval: approval({ hash: IntentVerifier.replaySafeHash(DemoBackend.WALLET, this.environment.chainId, DIGEST), expiry }),
-            debit: null,
-            intent: { digest: DIGEST, settles: 'message_signature' },
-          };
-    return [201, { ...shared, status: 'awaitingSignature', authorization, ...signable }];
+    });
+    return [
+      200,
+      {
+        quoteId,
+        paymentChannel: contact?.bank ? 'iban' : 'onchain',
+        fromAmount: Number(this.script.quoteAmount ?? amount),
+        fromCurrency: token,
+        toAmount: Number(contact?.bank ? Money.sum([amount, '-1.50']) : amount),
+        toCurrency: contact?.bank?.currency ?? token,
+        minToAmount: null,
+        feeAmount: contact?.bank ? 1.5 : 0,
+        feeCurrency: token,
+        rate: 1,
+        expiresAt: new Date(this.now() + 120_000).toISOString(),
+        contactId: body.contactId ?? null,
+        depositAddress: null,
+        depositToken: token,
+        recipientAddress: contact?.crypto?.address ?? null,
+        paymentReference: body.paymentReference ?? null,
+      },
+    ];
   }
 
-  private fund(payment: DemoPayment, status: 'submitted' | 'settled'): void {
-    payment.status = status;
+  private submit(call: DemoCall): Answer {
+    const payment = this.payments.get(String(call.body?.quoteId));
+    if (!payment) return [404, DemoBackend.refusal('not_found', 'No such quote')];
+    if (payment.status === 'quoted') payment.status = 'submitted';
+    const mode = this.script.mode ?? 'deposit_address';
+    return [
+      200,
+      {
+        status: 'pending',
+        executionContract: {
+          mode,
+          depositAddress: mode === 'deposit_address' ? payment.depositAddress : null,
+          depositMemo: null,
+          depositAmount: payment.amount,
+          depositToken: payment.token,
+          approval: null,
+          transaction: null,
+          typedData:
+            mode === 'message_signature'
+              ? { domain: {}, types: {}, primaryType: 'Order', message: {}, digest: messagePayload().message!.digest, signingScheme: 'eip1271' }
+              : null,
+          requiresExecution: false,
+        },
+        walletFunding: null,
+      },
+    ];
+  }
+
+  private prepare(call: DemoCall): Answer {
+    const scripted = this.script.prepares.shift();
+    if (scripted) return scripted;
+    const intent = (call.body?.intent ?? {}) as { quoteId?: string };
+    const payment = this.payments.get(String(intent.quoteId));
+    if (!payment) return [404, DemoBackend.refusal('not_found', 'No such quote')];
+    if (payment.status === 'funded' || payment.status === 'confirmed')
+      return [409, DemoBackend.refusal('payment_already_sent', 'This payment was already executed')];
+    const expiry = Number(call.body?.requestExpiry);
+    if ((this.script.mode ?? 'deposit_address') === 'message_signature') return [200, messagePayload({ expiry, wallet: DemoBackend.WALLET as Hex })];
+    const token = TOKENS[payment.token]?.addresses[this.environment.chainId] ?? TOKENS.USDC!.addresses[this.environment.chainId]!;
+    const op = operation({
+      from: this.walletOf(payment.source),
+      to: payment.depositAddress as Hex,
+      token,
+      amountAtomic: Decimal.toUnits(this.script.debitAmount ?? payment.amount, 6),
+    });
+    return [200, prepared(op, { expiry, recipient: payment.depositAddress as Hex })];
+  }
+
+  private signed(call: DemoCall): Answer {
+    const scripted = this.script.submits.shift();
+    if (scripted === 'drop') throw new TypeError('fetch failed');
+    if (scripted && scripted !== 'lost') return scripted;
+    const payment = [...this.payments.values()].find((row) => row.status === 'submitted');
+    if (!payment || !call.body?.userAuthorizationSignature) return [409, DemoBackend.refusal('approval_unavailable', 'The approval was used')];
+    this.fund(payment);
+    if (scripted === 'lost') throw new TypeError('fetch failed');
+    return [200, { status: 'submitted', userOperationHash: payment.transactionHash, quoteExecution: null }];
+  }
+
+  private fund(payment: DemoPayment): void {
+    payment.status = 'funded';
     this.shift(payment.source, `-${payment.amount}`);
-    if (payment.destination) this.shift(payment.destination, payment.amount);
-    const account = payment.source.startsWith('acc_') ? payment.source : undefined;
+    if (payment.destination && payment.destination !== 'USDC') this.shift(payment.destination, payment.amount);
+    const account = this.subs.some((row) => row.id === payment.source) ? payment.source : undefined;
     this.rows.unshift(
       this.row(
         payment.kind === 'payouts' ? 'payout' : 'move',
@@ -358,83 +444,102 @@ export class DemoBackend {
     );
   }
 
-  private confirm(kind: string, id: string, call: DemoCall): Answer {
-    const scripted = this.script.confirms.shift();
-    if (scripted === 'drop') throw new TypeError('fetch failed');
-    if (scripted && scripted !== 'lost') return scripted;
-    const payment = [...this.payments.values()].find((row) => row.id === id);
-    if (!payment || !call.body?.signature) return [404, DemoBackend.refusal('not_found', 'No such payment')];
-    if (payment.status !== 'awaitingSignature') return [409, DemoBackend.refusal(`${kind.slice(0, -1)}_not_confirmable`, 'This payment was already confirmed')];
-    this.fund(payment, 'submitted');
-    if (scripted === 'lost') throw new TypeError('fetch failed');
-    return [200, { id, status: 'submitted', transactionHash: payment.transactionHash, pollUrl: `${this.environment.apiUrl}/${kind}/${id}` }];
-  }
-
-  private read(id: string): Answer {
-    const payment = [...this.payments.values()].find((row) => row.id === id);
-    if (!payment) return [404, DemoBackend.refusal('not_found', 'No such payment')];
+  private status(quoteId: string): Answer {
+    const payment = this.payments.get(quoteId);
+    if (!payment) return [404, DemoBackend.refusal('not_found', 'No such quote')];
     payment.reads += 1;
-    if (payment.status === 'submitted' && payment.reads >= (this.options.readsToSettle ?? 1)) payment.status = 'settled';
-    return [200, { id, status: payment.status, transactionHash: payment.transactionHash, createdAt: new Date(this.now()).toISOString() }];
+    if (payment.status === 'funded' && payment.reads >= (this.options.readsToSettle ?? 1)) payment.status = 'confirmed';
+    const status = payment.status === 'confirmed' ? 'confirmed' : payment.status === 'funded' ? 'confirming' : 'pending';
+    return [
+      200,
+      {
+        id: `tr_${quoteId}`,
+        quoteId,
+        type: payment.kind === 'payouts' ? 'payout' : 'swap',
+        paymentChannel: 'onchain',
+        status,
+        fromAmount: Number(payment.amount),
+        fromCurrency: payment.token,
+        toAmount: Number(payment.amount),
+        toCurrency: payment.token,
+        originTxHash: payment.status === 'quoted' || payment.status === 'submitted' ? null : payment.transactionHash,
+        destinationTxHash: null,
+        transactionId: payment.status === 'confirmed' ? 'tx_done' : null,
+        depositAddress: payment.depositAddress,
+        explorerUrl: null,
+        errorMessage: null,
+        expiresAt: null,
+        createdAt: new Date(this.now()).toISOString(),
+      },
+    ];
   }
 
   private table(): [string, RegExp, Handler][] {
     const iso = () => new Date(this.now()).toISOString();
-    const profile = {
-      id: 'cl_acme7YQ2Kf',
-      status: 'ready',
+    const user = {
+      id: 'u_acme7YQ2Kf',
       name: 'Acme Treasury Ltd',
       email: DemoBackend.EMAIL,
-      kybStatus: this.verified ? 'approved' : 'notStarted',
-      verifiedAt: new Date(this.now() - 900 * DemoBackend.HOUR).toISOString(),
-      baseSmartWallet: DemoBackend.WALLET,
+      isBusiness: true,
+      verifiedAt: this.verified ? new Date(this.now() - 900 * DemoBackend.HOUR).toISOString() : null,
       transferPolicy: { allowFiat: true, allowCrypto: true, allowThirdParty: true, allowSwap: true, dualApproval: false, isFrozen: false },
     };
+    const accounts = () => [
+      ...Object.entries(this.main).map(([token, balance]) => ({
+        id: `main_${token}`,
+        userId: user.id,
+        account: `base_smart_wallet/${token}`,
+        assetCode: token,
+        balance: Number(balance),
+        isActive: true,
+        syncedAt: null,
+        chain: null,
+        address: null,
+        label: null,
+      })),
+      ...this.subs,
+    ];
     return [
-      [
-        'POST',
-        /^\/auth\/challenge$/,
-        ({ body }) => {
-          const expiry = Number(body?.requestExpiry);
-          const message = `I am the owner of ${body?.email} ${body?.nonce}`;
-          return [
-            200,
-            {
-              challengeId: 'c1',
-              payload: payload({ message, expiry, idempotencyKey: `developer-key-login:00ff:${body?.nonce}` }),
-              expiresAt: new Date(expiry).toISOString(),
-            },
-          ];
-        },
-      ],
-      ['POST', /^\/auth\/token$/, () => [200, { accessToken: 'demo-access', refreshToken: 'demo-refresh', expiresIn: 3600, userId: profile.id }]],
-      ['GET', /^\/client$/, () => [200, profile]],
+      ['GET', /^\/user$/, () => [200, user]],
       [
         'GET',
-        /^\/client\/balance$/,
-        () => [
+        /^\/user\/accounts$/,
+        ({ path }) => [
           200,
           {
-            clientId: profile.id,
-            baseSmartWallet: DemoBackend.WALLET,
-            totalUsd: Money.sum([...Object.values(this.main), ...this.subs.map((account) => String(account.balance))]),
-            accounts: [
-              ...Object.entries(this.main).map(([account, balance]) => ({ account, balance, usdValue: balance })),
-              ...this.subs.map((account) => ({ account: account.asset, balance: account.balance, usdValue: account.balance, accountId: account.accountId })),
-            ],
+            accounts: accounts(),
+            wallets: path.includes('include=wallets')
+              ? Object.entries(this.main).map(([token, balance]) => ({
+                  accountId: DemoBackend.WALLET,
+                  chainId: 'base',
+                  walletType: 'base-aa-wallet',
+                  balanceUsd: Number(balance),
+                  rawBalance: Money.sum([balance, '0']),
+                  balanceByToken: { [token]: balance },
+                  custodial: false,
+                }))
+              : null,
+            evmAddress: null,
+            privyAddress: null,
           },
         ],
       ],
-      ['GET', /^\/client\/accounts$/, () => [200, { items: this.subs, nextCursor: null }]],
-      ['GET', /^\/client\/accounts\/(\w+)$/, (_, match) => [200, this.subs.find((account) => account.accountId === match[1])]],
+      [
+        'GET',
+        /^\/user\/accounts\/(\w+)$/,
+        (_, match) => {
+          const found = this.subs.find((account) => account.id === match[1]);
+          return found ? [200, found] : [404, DemoBackend.refusal('account_not_found', 'No such account')];
+        },
+      ],
       [
         'POST',
-        /^\/client\/accounts$/,
+        /^\/user\/accounts$/,
         ({ body }) => {
-          const scripted = this.script.opens.shift();
+          const scripted = this.script.accounts.shift();
           if (scripted) return scripted;
-          const existing = this.subs.find((account) => account.label === body?.label && account.asset === body?.asset);
-          if (existing) return [200, existing];
+          const existing = this.subs.find((account) => account.label === body?.label && account.assetCode === (body?.asset ?? 'USDC'));
+          if (existing) return [201, existing];
           const opened = this.sub(
             `acc_demo${this.subs.length + 1}`,
             String(body?.label),
@@ -446,110 +551,138 @@ export class DemoBackend {
           return [201, opened];
         },
       ],
-      ['GET', /^\/banks$/, ({ path }) => this.script.banks.shift() ?? this.banks(new URLSearchParams(path.split('?')[1]).get('accountId'))],
-      [
-        'GET',
-        /^\/banks\/(\w+)$/,
-        ({ path }, match) => [200, this.rails(new URLSearchParams(path.split('?')[1]).get('accountId') ?? undefined).find((rail) => rail.product === match[1])],
-      ],
+      ['GET', /^\/banks$/, () => this.script.banks.shift() ?? this.banks()],
       [
         'POST',
         /^\/banks$/,
-        ({ body }) => [
-          201,
-          { ...this.rails(body?.accountId as string | undefined).find((rail) => rail.product === body?.product), opened: true, status: 'preparing' },
-        ],
-      ],
-      [
-        'POST',
-        /^\/swaps\/preview$/,
-        ({ body }) => [
-          200,
-          {
-            sourceAccount: body?.sourceAccount,
-            destinationAccount: body?.destinationAccount,
-            quote: this.swapQuote(String(body?.sourceAccount), String(body?.destinationAccount), String(body?.amount)),
-          },
-        ],
-      ],
-      [
-        'POST',
-        /^\/payouts\/preview$/,
-        ({ body }) =>
-          this.script.previews.shift() ?? [
+        ({ body }) => {
+          const bank = this.catalog(body?.accountId as string | undefined).find((row) => row.product === body?.product);
+          return [
             200,
             {
-              toAmount: Money.sum([String(body?.amount), '-1.50']),
-              toCurrency: body?.rail === 'sepa' ? 'EUR' : 'USD',
-              minAmount: '5.00',
-              feeAmount: '0.50',
-              fixedFee: '1.00',
-            },
-          ],
-      ],
-      ['POST', /^\/(payouts|swaps)$/, (call, match) => this.open(match[1] as 'payouts' | 'swaps', call)],
-      ['POST', /^\/(payouts|swaps)\/(\w+)\/confirm$/, (call, match) => this.confirm(match[1], match[2], call)],
-      ['GET', /^\/(?:payouts|swaps)\/(\w+)$/, (_, match) => this.read(match[1])],
-      ['GET', /^\/contacts$/, () => [200, { items: this.contacts, nextCursor: null }]],
-      [
-        'POST',
-        /^\/contacts$/,
-        ({ body }) => {
-          const contact = { id: `ct_demo${this.contacts.length + 1}`, isExternal: true, createdAt: iso(), ...body };
-          this.contacts.push(contact);
-          return [201, contact];
-        },
-      ],
-      [
-        'GET',
-        /^\/contacts\/(\w+)\/capabilities$/,
-        (_, match) => {
-          const bank = this.contacts.find((row) => row.id === match[1])?.bank as { method: string; currency: string } | undefined;
-          const option = bank
-            ? {
-                bankId: this.script.capabilityBank === undefined ? (bank.currency === 'EUR' ? 'bnk_eu' : 'bnk_us') : this.script.capabilityBank,
-                method: bank.method,
-                currency: bank.currency,
-                available: true,
-                minAmount: '5.00',
-                maxAmount: '250000.00',
-                feeBps: 25,
-                fixedFee: '1.00',
-              }
-            : { method: 'onchain', currency: 'USDC', available: true, minAmount: '0.01' };
-          return [200, { contactId: match[1], available: true, options: [option] }];
-        },
-      ],
-      [
-        'POST',
-        /^\/payins$/,
-        ({ body }) => {
-          const amount = String(body?.amount);
-          return [
-            201,
-            {
-              id: 'pi_demo1',
-              status: 'awaitingFunds',
-              rail: body?.rail ?? null,
-              quote: { amount, currency: body?.currency, settlementAmount: Money.sum([amount, '-0.75']), feeAmount: '0.75', feeCurrency: body?.currency },
-              createdAt: iso(),
+              product: body?.product,
+              bank: bank ? { ...bank, id: `bnk_${String(body?.product)}${String(body?.accountId ?? '')}`, status: 'preparing' } : null,
+              kycUrl: null,
+              kycStatus: null,
+              blockers: [],
             },
           ];
         },
       ],
       [
         'POST',
-        /^\/payins\/(\w+)\/instructions$/,
-        (_, match) => [
+        /^\/moves\/quote$/,
+        ({ body }) =>
+          this.script.quotes.shift() ?? [
+            200,
+            this.swapQuote(
+              this.side(body?.from),
+              this.side(body?.to),
+              String(body?.amount),
+              body?.fromToken as string | undefined,
+              body?.toToken as string | undefined,
+            ),
+          ],
+      ],
+      [
+        'POST',
+        /^\/payouts\/quote\/dry_run$/,
+        ({ body }) =>
+          this.script.estimates.shift() ?? [
+            200,
+            {
+              amountTo: Number(Money.sum([String(body?.amount), '-1.50'])),
+              currencyTo: body?.rail === 'sepa' ? 'EUR' : 'USD',
+              minAmount: 5,
+              fee: 0.5,
+              fixedFee: 1,
+              flatFee: null,
+            },
+          ],
+      ],
+      ['POST', /^\/payouts\/quote$/, (call) => this.payoutQuote(call)],
+      ['POST', /^\/(?:payouts|moves)\/quote\/submit$/, (call) => this.submit(call)],
+      ['POST', /^\/signing\/payload$/, (call) => this.prepare(call)],
+      ['POST', /^\/signing\/submit$/, (call) => this.signed(call)],
+      ['GET', /^\/transactions\/(\w+)\/status$/, (_, match) => this.status(match[1])],
+      ['GET', /^\/user\/contacts$/, () => [200, { contacts: this.contacts, total: this.contacts.length }]],
+      [
+        'POST',
+        /^\/user\/contacts$/,
+        ({ body }) => {
+          const contact = { id: `ct_demo${this.contacts.length + 1}`, isExternal: true, createdAt: iso(), ...body };
+          this.contacts.push(contact);
+          return [201, { id: contact.id }];
+        },
+      ],
+      [
+        'POST',
+        /^\/payouts\/recipient\/capabilities$/,
+        ({ body }) => {
+          const contactId = String(body?.contactId);
+          const bank = this.contacts.find((row) => row.id === contactId)?.bank as { method: string; currency: string } | undefined;
+          const option = bank
+            ? {
+                bankAccountId: this.script.capabilityBank === undefined ? (bank.currency === 'EUR' ? 'bnk_eu' : 'bnk_us') : this.script.capabilityBank,
+                method: bank.method,
+                rail: bank.method,
+                currency: bank.currency,
+                available: true,
+                minAmount: 5,
+                maxAmount: 250000,
+                feeBps: '25',
+                fixedFee: 1,
+                memo: { supported: true, required: false },
+                purpose: { supported: false, required: false },
+                documents: { supported: false, required: false },
+                blockers: [],
+              }
+            : { bankAccountId: null, method: 'onchain', currency: 'USDC', available: true, minAmount: 0.01, blockers: [] };
+          return [200, { contactId, available: true, options: [option], blockers: [], recipient: {} }];
+        },
+      ],
+      [
+        'POST',
+        /^\/payins\/quote$/,
+        ({ body }) => {
+          const amount = String(body?.amount);
+          return [
+            200,
+            {
+              quoteId: 'pi_demo1',
+              fromAmount: Number(amount),
+              fromCurrency: body?.currency,
+              toAmount: Number(Money.sum([amount, '-0.75'])),
+              toCurrency: 'USDC',
+              feeAmount: 0.75,
+              feeCurrency: body?.currency,
+              minToAmount: null,
+              rate: 1,
+              expiresAt: null,
+            },
+          ];
+        },
+      ],
+      [
+        'POST',
+        /^\/payins\/quote\/submit$/,
+        () => [
           200,
           {
-            payinId: match[1],
-            kind: 'bank',
-            amount: '250.00',
-            currency: 'EUR',
-            paymentReference: 'HVN-88213',
-            singleUse: true,
-            requisites: { fields: { iban: 'MT29CFTE28004000000000005634364', bic: 'CFTEMTM1' }, holder: {}, bankName: 'Example Bank Europe', state: 'active' },
+            status: 'awaiting_deposit',
+            executionContract: null,
+            paymentInstructions: {
+              kind: 'bank',
+              amount: '250.00',
+              currency: 'EUR',
+              paymentReference: 'HVN-88213',
+              singleUse: true,
+              expiresAt: null,
+              requisites: { fields: { iban: 'MT29CFTE28004000000000005634364', bic: 'CFTEMTM1' }, holder: {}, bankName: 'Example Bank Europe' },
+              qrPayload: null,
+              url: null,
+              message: null,
+            },
           },
         ],
       ],
@@ -563,19 +696,23 @@ export class DemoBackend {
             (row) =>
               (!query.get('accountId') || row.accountId === query.get('accountId')) &&
               (!query.get('incomeOnly') || row.isIncome) &&
-              (!needle || String(row.counterparty).toLowerCase().includes(needle)),
+              (!needle || String(row.name).toLowerCase().includes(needle)),
           );
-          const from = Number(query.get('cursor') ?? 0);
+          const from = Number(query.get('offset') ?? 0);
           const limit = Number(query.get('limit') ?? 25);
-          return [200, { items: matching.slice(from, from + limit), nextCursor: matching.length > from + limit ? String(from + limit) : null }];
+          return [200, { transactions: matching.slice(from, from + limit), summary: null }];
         },
       ],
       [
         'GET',
-        /^\/client\/kyb$/,
+        /^\/kyb$/,
         () => [
           200,
-          { status: 'approved', missing: [], application: { status: 'approved', submittedAt: new Date(this.now() - 950 * DemoBackend.HOUR).toISOString() } },
+          {
+            kybStatus: this.verified ? 'approved' : 'not_started',
+            missingFields: [],
+            application: { status: 'approved', submittedAt: new Date(this.now() - 950 * DemoBackend.HOUR).toISOString() },
+          },
         ],
       ],
       [
@@ -583,25 +720,27 @@ export class DemoBackend {
         /^\/sandbox\/kyb\/status$/,
         ({ body }) => {
           this.verified = body?.status === 'approved';
-          profile.kybStatus = this.verified ? 'approved' : 'rejected';
-          return [200, { status: profile.kybStatus }];
+          user.verifiedAt = this.verified ? iso() : null;
+          return [200, { status: this.verified ? 'approved' : 'rejected' }];
         },
       ],
       [
         'POST',
-        /^\/sandbox\/deposits$/,
-        ({ body, idempotencyKey }) => {
+        /^\/sandbox\/(?:crypto\/)?deposits$/,
+        ({ body }) => {
           this.shift(String(body?.accountId ?? body?.token ?? 'USDC'), String(body?.amount));
           return [
             200,
             {
-              depositId: 'dep_demo1',
-              status: 'settled',
-              token: body?.token ?? 'USDC',
-              amount: body?.amount,
-              credited: body?.amount,
-              currency: 'USDC',
-              idempotencyKey,
+              id: 'dep_demo1',
+              quoteId: null,
+              type: 'deposit',
+              status: 'completed',
+              amount: String(body?.amount),
+              currency: String(body?.token ?? 'USDC'),
+              txHash: null,
+              transactionId: null,
+              accountId: body?.accountId ?? null,
             },
           ];
         },
@@ -611,15 +750,26 @@ export class DemoBackend {
         /^\/sandbox\/payins\/(\w+)\/complete$/,
         (_, match) => [
           200,
-          { depositId: match[1], status: 'settled', token: 'USDC', amount: '250.00', credited: '249.25', currency: 'EUR', idempotencyKey: '' },
+          {
+            id: match[1],
+            quoteId: match[1],
+            type: 'payin',
+            status: 'completed',
+            amount: '249.25',
+            currency: 'USDC',
+            txHash: null,
+            transactionId: null,
+            accountId: null,
+          },
         ],
       ],
       [
         'GET',
-        /^\/chains$/,
+        /^\/public\/chains$/,
         () => [
           200,
           {
+            tokens: [],
             chains: [
               { chain: 'base', name: 'Base', settlement: true, tokens: [] },
               { chain: 'arb', name: 'Arbitrum', settlement: false, tokens: [] },
