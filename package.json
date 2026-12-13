@@ -1,7 +1,7 @@
 {
   "name": "@hevn/dapi-sdk",
-  "version": "0.1.0",
-  "description": "Node.js SDK for the HEVN API (/dapi/v1): HEVN Connect, external wallets and sub accounts, with every payment verified before it is signed",
+  "version": "0.2.0",
+  "description": "Node.js SDK for the HEVN API: API keys, HEVN Connect, partner clients, sub accounts and payouts, with every payment verified before it is signed",
   "license": "MIT",
   "type": "module",
   "main": "./src/index.ts",
