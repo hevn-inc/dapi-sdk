@@ -2,17 +2,17 @@
 
 A full-screen terminal app for your own HEVN account, built on [`@hevn/dapi-sdk`](../README.md): balances,
 sub accounts, payments, recipients, deposits and activity, with every payment checked by the SDK before
-your developer key signs it.
+your signing key signs it.
 
-It covers the account the developer key belongs to. It does not onboard companies, submit verification,
-or act for your customers.
+It covers the account the API key belongs to, or the one `HEVN_ACCOUNT` names. It does not onboard
+companies, submit verification, or act for your customers.
 
 ## Run
 
 ```bash
 cd cli
 npm install
-export HEVN_KEY_PEM=./hevn-sandbox.pem HEVN_EMAIL=you@example.com
+export HEVN_API_KEY=hk_sandbox_… HEVN_SIGNING_KEY_PEM=./hevn-sandbox.pem
 npm start                          # or: npx hevn, after npm link
 npm start -- --env-file ../.env    # read the variables from a file you name; unknown options stop the app
 ```
@@ -33,15 +33,16 @@ verification as in production.
 
 ## Environment
 
-| Variable         | Meaning                                                                                |
-| ---------------- | -------------------------------------------------------------------------------------- |
-| `HEVN_KEY_PEM`   | Developer key: the PEM itself or a path to its file. Never written to disk or printed. |
-| `HEVN_EMAIL`     | Email of the account the key belongs to.                                               |
-| `HEVN_ENV`       | `sandbox` (default) or `production`. Any other value stops the app before it starts.   |
-| `HEVN_API_URL`   | Optional: another deployment of the API.                                               |
-| `NO_COLOR`       | Turns colors off.                                                                      |
-| `HEVN_NO_MOTION` | Turns the splash and animations off, same as `--no-motion`.                            |
-| `HEVN_ASCII`     | Forces ASCII borders and glyphs. Chosen automatically when the locale is not UTF-8.    |
+| Variable               | Meaning                                                                                                  |
+| ---------------------- | -------------------------------------------------------------------------------------------------------- |
+| `HEVN_API_KEY`         | API key, sent as a bearer token. Required. Never written to disk or printed.                             |
+| `HEVN_SIGNING_KEY_PEM` | Signing key: the PEM itself or a path to its file. Needed only to send money. Never written or printed.  |
+| `HEVN_ACCOUNT`         | Optional: the account UUID or `cl_…` id the key acts for, sent as `X-Hevn-Account`.                      |
+| `HEVN_ENV`             | `sandbox` (default) or `production`. Any other value stops the app before it starts.                     |
+| `HEVN_API_URL`         | Optional: another deployment of the API, ending in `/api/v1`.                                            |
+| `NO_COLOR`             | Turns colors off.                                                                                        |
+| `HEVN_NO_MOTION`       | Turns the splash and animations off, same as `--no-motion`.                                              |
+| `HEVN_ASCII`           | Forces ASCII borders and glyphs. Chosen automatically when the locale is not UTF-8.                      |
 
 Variables come from the process environment. An env file is read only when you name it with
 `--env-file <path>`; nothing is loaded from the working directory on its own. Values already set in the
@@ -114,17 +115,21 @@ you typed and what the prompt showed:
   the one the recipient's payment options name. With one it is used, with several you pick, and it is shown in
   the review and in the prompt as "Paid through". With none, the wizard stops before the review and offers to
   request bank details for that account in Deposit. On-chain payouts and moves need no bank account.
-- A payment HEVN completes without asking for a signature is labelled "sent without a signature", and its
-  booked terms are compared with what you approved.
+- A quote whose booked terms differ from what you approved (amount, currency, fee ceiling, minimum received)
+  is refused before anything is signed.
+- When your account needs a second approver, HEVN files the payment as a transfer request instead of asking
+  for a signature. The receipt says "not signed: filed as a transfer request", and a person approves it in the
+  HEVN app.
 
-Every action that changes something carries one idempotency key, created when the order is built and kept
-with it.
+Every order carries one request key, created when the order is built and kept with it. The app books the quote
+once per order and keeps it; a retry signs that same quote again, and HEVN never pays one quote twice.
 
 - If the app refuses to sign, or the request is rejected before any signature was posted, the receipt says
-  "nothing was signed"; `r` retries with the same key and `Esc` goes back to the review.
-- Once a signature was posted under a key, that key is remembered for the session. If no final answer comes
+  "nothing was signed"; `r` retries the same booked quote (a fresh one when it expired) and `Esc` goes back to
+  the review.
+- Once a signature was posted for an order, the order is remembered for the session. If no final answer comes
   back, the receipt says the outcome is unknown, and it stays so through any later failure: the only choices
-  are `r` (retry with the same key, which cannot pay twice) and `a` (check Activity). A retry that finds the
+  are `r` (retry the same quote, which cannot pay twice) and `a` (check Activity). A retry that finds the
   payment already made shows its real status, marked "signed in an earlier attempt".
 - An accepted payment that settles slowly is shown as "Submitted, still settling" and followed until it
   settles or fails.
