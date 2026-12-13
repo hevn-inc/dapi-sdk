@@ -33,16 +33,16 @@ verification as in production.
 
 ## Environment
 
-| Variable               | Meaning                                                                                                  |
-| ---------------------- | -------------------------------------------------------------------------------------------------------- |
-| `HEVN_API_KEY`         | API key, sent as a bearer token. Required. Never written to disk or printed.                             |
-| `HEVN_SIGNING_KEY_PEM` | Signing key: the PEM itself or a path to its file. Needed only to send money. Never written or printed.  |
-| `HEVN_ACCOUNT`         | Optional: the account UUID or `cl_…` id the key acts for, sent as `X-Hevn-Account`.                      |
-| `HEVN_ENV`             | `sandbox` (default) or `production`. Any other value stops the app before it starts.                     |
-| `HEVN_API_URL`         | Optional: another deployment of the API, ending in `/api/v1`.                                            |
-| `NO_COLOR`             | Turns colors off.                                                                                        |
-| `HEVN_NO_MOTION`       | Turns the splash and animations off, same as `--no-motion`.                                              |
-| `HEVN_ASCII`           | Forces ASCII borders and glyphs. Chosen automatically when the locale is not UTF-8.                      |
+| Variable               | Meaning                                                                                                 |
+| ---------------------- | ------------------------------------------------------------------------------------------------------- |
+| `HEVN_API_KEY`         | API key, sent as a bearer token. Required. Never written to disk or printed.                            |
+| `HEVN_SIGNING_KEY_PEM` | Signing key: the PEM itself or a path to its file. Needed only to send money. Never written or printed. |
+| `HEVN_ACCOUNT`         | Optional: the account UUID or `cl_…` id the key acts for, sent as `X-Hevn-Account`.                     |
+| `HEVN_ENV`             | `sandbox` (default) or `production`. Any other value stops the app before it starts.                    |
+| `HEVN_API_URL`         | Optional: another deployment of the API, ending in `/api/v1`.                                           |
+| `NO_COLOR`             | Turns colors off.                                                                                       |
+| `HEVN_NO_MOTION`       | Turns the splash and animations off, same as `--no-motion`.                                             |
+| `HEVN_ASCII`           | Forces ASCII borders and glyphs. Chosen automatically when the locale is not UTF-8.                     |
 
 Variables come from the process environment. An env file is read only when you name it with
 `--env-file <path>`; nothing is loaded from the working directory on its own. Values already set in the
