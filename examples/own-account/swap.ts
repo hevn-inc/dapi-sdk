@@ -1,27 +1,20 @@
-import { randomUUID } from 'node:crypto';
+import { type WalletToken } from '../../src/index.ts';
+import { Example } from '../env.ts';
 
-import { DeveloperKey, Hevn, HevnApiError, type AccountKey } from '../../src/index.ts';
+const [fromToken = 'USDC', toToken = 'EURC', amount = '1'] = process.argv.slice(2);
+const hevn = Example.hevn();
 
-const [from = 'USDC', to = 'EURC', amount = '0.20'] = process.argv.slice(2) as [AccountKey?, AccountKey?, string?];
-
-const { own } = new Hevn({ key: DeveloperKey.fromEnv(), email: process.env.HEVN_EMAIL ?? '' });
-
-try {
-  // Preview reserves nothing; it is safe to call on every keystroke.
-  const priced = await own.swaps.preview({ sourceAccount: from, destinationAccount: to, amount });
-  console.log('swap quote', `${amount} ${from} -> ${priced.quote.toAmount} ${to}`, 'rate', priced.quote.rate, 'fee', priced.quote.feeAmount);
-
-  // A swap converts between the accounts of your own main wallet; the developer key signs it. The answer is a debit
-  // or an intent, so the intent is pinned to your wallet too.
-  const { prepared, receipt } = await own.swaps.send(
-    { sourceAccount: from, destinationAccount: to, amount },
-    { debit: { token: from, amount }, intent: { smartWallet: await own.smartWallet() } },
-    { idempotencyKey: `swap-${randomUUID()}` },
+await Example.run(async () => {
+  const input = { from: 'hevn' as const, to: 'hevn' as const, fromToken: fromToken as WalletToken, toToken: toToken as WalletToken, amount: Number(amount) };
+  const priced = await hevn.own.swaps.quote(input);
+  console.log(
+    'swap quote',
+    `${priced.fromAmount} ${priced.fromCurrency} -> ${priced.toAmount} ${priced.toCurrency}`,
+    'min',
+    priced.minToAmount,
+    'solver',
+    priced.solver,
   );
-  console.log('swap', prepared.id, receipt.status, receipt.transactionHash ?? '');
-} catch (error) {
-  // The sandbox has no exchange venue behind it, so swaps are refused there.
-  if (!(error instanceof HevnApiError)) throw error;
-  console.error('swap refused:', error.status, error.code, error.message);
-  process.exit(2);
-}
+  const { quote, receipt } = await hevn.own.swaps.send(input, { quote: { minToAmount: priced.minToAmount ?? priced.toAmount } });
+  console.log('swap', quote.quoteId, receipt.status);
+});

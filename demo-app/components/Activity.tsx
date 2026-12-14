@@ -8,7 +8,7 @@ import type { Resource } from '@/client/useResource';
 import { StatusBadge } from './StatusBadge';
 
 export function Activity({ activity }: { activity: Resource<TransactionPage> }) {
-  const items = activity.data?.items ?? [];
+  const items = activity.data?.transactions ?? [];
 
   return (
     <section className="panel" aria-labelledby="activity-title">
@@ -31,13 +31,13 @@ export function Activity({ activity }: { activity: Resource<TransactionPage> }) 
           {items.map((item, index) => {
             const side = item.isIncome ? item.to : item.from;
             return (
-              <li key={item.id ?? `${item.createdAt}-${index}`} className="ledger-row">
+              <li key={item.id ?? `${item.time}-${index}`} className="ledger-row">
                 <span className={`ledger-sign ${item.isIncome ? 'in' : 'out'}`} aria-hidden="true">
                   {item.isIncome ? '+' : '−'}
                 </span>
                 <span className="ledger-what">
-                  <span className="ledger-title">{item.counterparty || Format.label(item.type)}</span>
-                  <span className="ledger-when">{Format.date(item.createdAt)}</span>
+                  <span className="ledger-title">{item.name || Format.label(item.type)}</span>
+                  <span className="ledger-when">{Format.date(item.time)}</span>
                 </span>
                 <StatusBadge status={item.status} label={Format.label(item.status)} />
                 <span className={`ledger-amount ${item.isIncome ? 'in' : ''}`}>

@@ -1,51 +1,49 @@
-import { DeveloperKey, Hevn } from '../../src/index.ts';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+
+import { Hevn } from '../../src/index.ts';
+import { Example } from '../env.ts';
 
 const [runId, amount = '0.10'] = process.argv.slice(2);
-if (!runId) {
-  console.error('usage: node examples/own-account/payroll.ts <run-id> [amount per contractor]');
-  process.exit(1);
-}
+if (!runId) Example.usage('node examples/own-account/payroll.ts <run-id> [amount]');
 
-const contractors = [
-  {
-    key: 'contractor-441',
-    name: 'Lena Fischer',
-    iban: 'DE89370400440532013000',
-    bankName: 'Commerzbank',
-    address: { country: 'DE', city: 'Berlin', streetAddress: 'Torstrasse 101', zip: '10119' },
-  },
-  {
-    key: 'contractor-442',
-    name: 'Daan de Vries',
-    iban: 'NL91ABNA0417164300',
-    bankName: 'ABN AMRO',
-    address: { country: 'NL', city: 'Amsterdam', streetAddress: 'Keizersgracht 62', zip: '1015CS' },
-  },
+const CONTRACTORS = [
+  { name: 'Contractor A', address: '0x000000000000000000000000000000000000dEaD' },
+  { name: 'Contractor B', address: '0x1111111111111111111111111111111111111111' },
 ];
 
-// You are the employer: the run is paid from your own main wallet and signed with the developer key.
-const employer = new Hevn({ key: DeveloperKey.fromEnv(), email: process.env.HEVN_EMAIL ?? '' }).own;
+class PayrollRun {
+  readonly file: string;
+  readonly quotes: Record<string, string>;
 
-for (const contractor of contractors) {
-  const contact = await employer.contacts.create({
-    name: contractor.name,
-    bank: {
-      method: 'sepa',
-      currency: 'EUR',
-      fields: { iban: contractor.iban },
-      holder: { type: 'individual', firstName: contractor.name.split(' ')[0], lastName: contractor.name.split(' ').slice(1).join(' ') },
-      bankName: contractor.bankName,
-    },
-    address: contractor.address,
-  });
-  // A bank payout names the virtual account it goes through: the bankId the contact's capabilities offer for your main wallet.
-  const { options = [] } = await employer.contacts.capabilities(contact.id, { amount });
-  const bankId = options.find((option) => option.available && option.bankId)?.bankId ?? undefined;
-  // The key names the payment: re-running the same run after a crash replays it instead of paying twice.
-  const { prepared, receipt } = await employer.payouts.send(
-    { contactId: contact.id, amount, bankId, paymentReference: `${runId} ${contractor.key}` },
-    { debit: { token: 'USDC', amount } },
-    { idempotencyKey: `${runId}:${contractor.key}` },
-  );
-  console.log('paid', contractor.key, prepared.id, receipt.status);
+  constructor(id: string) {
+    this.file = `.payroll-${id.replace(/[^A-Za-z0-9_-]/g, '_')}.json`;
+    this.quotes = existsSync(this.file) ? JSON.parse(readFileSync(this.file, 'utf8')) : {};
+  }
+
+  remember(name: string, quoteId: string): void {
+    this.quotes[name] = quoteId;
+    writeFileSync(this.file, JSON.stringify(this.quotes, null, 2));
+  }
 }
+
+const hevn = Example.hevn();
+const { own } = hevn;
+const run = new PayrollRun(runId);
+
+await Example.run(async () => {
+  for (const contractor of CONTRACTORS) {
+    const earlier = run.quotes[contractor.name];
+    if (earlier) {
+      const status = await own.payouts.status(earlier);
+      if (!['failed', 'expired', 'canceled', 'cancelled'].includes(status.status)) {
+        console.log('already paid', contractor.name, earlier, status.status);
+        continue;
+      }
+    }
+    const contact = await own.contacts.create({ name: contractor.name, crypto: { chain: 'base', token: 'USDC', address: contractor.address } });
+    const { quote, submission } = await own.payouts.book({ contactId: contact.id, amount: Number(amount), paymentReference: `${runId}-${contractor.name}` });
+    run.remember(contractor.name, quote.quoteId);
+    const { receipt } = await own.payouts.fund(quote, submission, 'USDC', { debit: { token: 'USDC', amount } });
+    console.log('paid', contractor.name, quote.quoteId, receipt.status, Hevn.FINAL_STATUSES.has(receipt.status) ? '' : '(still settling)');
+  }
+});

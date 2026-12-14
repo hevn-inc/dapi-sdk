@@ -40,10 +40,10 @@ export function ActivityScreen() {
   const load = (next: ActivityFilter, from?: string) => {
     setBusy(true);
     desk.hevn.own.transactions
-      .list({ ...next, limit: 25, cursor: from })
+      .list({ ...next, limit: 25, offset: from ? Number(from) : 0 })
       .then((page) => {
-        setRows((current) => (from && current ? [...current, ...page.items] : page.items));
-        setCursor(page.nextCursor ?? null);
+        setRows((current) => (from && current ? [...current, ...page.transactions] : page.transactions));
+        setCursor(page.transactions.length === 25 ? String((from ? Number(from) : 0) + 25) : null);
       })
       .catch((error: unknown) => {
         setRows((current) => current ?? []);
@@ -117,10 +117,10 @@ export function ActivityScreen() {
             { title: 'Status', width: 9 },
           ]}
           rows={rows.map((row) => [
-            { text: Format.ago(row.createdAt, now()), dim: true },
+            { text: Format.ago(row.time, now()), dim: true },
             { text: row.isIncome ? look.glyph.down : look.glyph.up, tone: row.isIncome ? 'ok' : 'accent' },
             Format.words(row.type),
-            row.counterparty ?? row.paymentReference ?? '',
+            row.name ?? row.paymentReference ?? '',
             { text: Describe.amount(row), bold: true, tone: row.status === 'failed' ? 'bad' : row.isIncome ? 'ok' : undefined },
             { text: Format.words(row.status), tone: Describe.tone(row.status) },
           ])}
@@ -133,11 +133,11 @@ export function ActivityScreen() {
           {selected.to && selected.from && Flow.side(selected) !== selected.to ? (
             <Field label="Delivered">{`${Money.show(selected.to.amount)} ${selected.to.currency}`}</Field>
           ) : null}
-          {selected.counterparty ? <Field label="Counterparty">{selected.counterparty}</Field> : null}
+          {selected.name ? <Field label="Counterparty">{selected.name}</Field> : null}
           {selected.paymentReference ? <Field label="Reference">{selected.paymentReference}</Field> : null}
           {selected.accountId ? <Field label="Account">{selected.accountId}</Field> : null}
           {selected.txHash ? <Field label="Transaction">{selected.txHash}</Field> : null}
-          <Field label="Created">{selected.createdAt}</Field>
+          <Field label="Created">{selected.time}</Field>
         </Card>
       ) : null}
     </Box>

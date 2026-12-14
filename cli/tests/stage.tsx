@@ -51,7 +51,7 @@ export class Stage {
   }
 
   confirms(): number {
-    return this.backend.calls.filter((call) => call.path.endsWith('/confirm')).length;
+    return this.backend.calls.filter((call) => call.path === '/signing/submit').length;
   }
 
   wait(ms = 60): Promise<void> {

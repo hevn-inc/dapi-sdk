@@ -1,10 +1,6 @@
-import { randomInt } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 
 import type { Environment } from './environment.ts';
-import type { ClientId, LoginChallenge, Tokens } from './intents.ts';
-import type { DeveloperKey } from './key.ts';
-import type { IntentVerifier } from './verify.ts';
 
 export type Fetch = typeof fetch;
 export type Query = Record<string, string | number | boolean | null | undefined>;
@@ -13,9 +9,19 @@ export interface RequestOptions {
   query?: Query;
   body?: unknown;
   idempotencyKey?: string;
+  account?: string;
+  retry?: boolean;
+}
+
+export interface FieldError {
+  field: string;
+  code?: string;
+  message?: string;
 }
 
 export class HevnApiError extends Error {
+  static readonly RETRYABLE = new Set(['rate_limited', 'provider_unavailable', 'not_ready']);
+
   override name = 'HevnApiError';
   readonly status: number;
   readonly code: string;
@@ -24,24 +30,57 @@ export class HevnApiError extends Error {
 
   constructor(status: number, body: unknown, requestId: string | null = null) {
     const error = (body as { error?: { code?: string; message?: string; details?: Record<string, unknown> } } | null)?.error ?? {};
-    const code = error.code ?? 'internal_error';
+    const code = error.code ?? HevnApiError.fallbackCode(status);
     super(`${status} ${code}: ${error.message ?? ''}`.trim());
     this.status = status;
     this.code = code;
     this.details = error.details ?? {};
-    this.requestId = requestId;
+    this.requestId = requestId ?? (typeof this.details.requestId === 'string' ? this.details.requestId : null);
+  }
+
+  static fallbackCode(status: number): string {
+    if (status === 429) return 'rate_limited';
+    if (status === 502 || status === 503 || status === 504) return 'provider_unavailable';
+    if (status === 404) return 'not_found';
+    return 'internal_error';
+  }
+
+  get retryable(): boolean {
+    return HevnApiError.RETRYABLE.has(this.code) || this.details.retryable === true;
+  }
+
+  get fields(): FieldError[] {
+    const fields = this.details.fields;
+    if (!Array.isArray(fields)) return [];
+    return fields.map((field) => (typeof field === 'string' ? { field } : (field as FieldError)));
   }
 }
 
+export interface HttpOptions {
+  authorization: () => string;
+  fetch?: Fetch;
+  maxRetries?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
 export class Http {
-  static readonly MAX_RATE_LIMIT_RETRIES = 5;
+  static readonly MAX_RETRIES = 5;
+  static readonly BACKOFF_MS = 1_000;
+  static readonly BACKOFF_CAP_MS = 8_000;
+  static readonly TRANSIENT_STATUS = new Set([425, 502, 503, 504]);
 
   readonly environment: Environment;
   readonly fetch: Fetch;
+  readonly maxRetries: number;
+  readonly #authorization: () => string;
+  readonly #sleep: (ms: number) => Promise<void>;
 
-  constructor(environment: Environment, fetchImpl: Fetch = fetch) {
+  constructor(environment: Environment, options: HttpOptions) {
     this.environment = environment;
-    this.fetch = fetchImpl;
+    this.fetch = options.fetch ?? fetch;
+    this.maxRetries = options.maxRetries ?? Http.MAX_RETRIES;
+    this.#authorization = options.authorization;
+    this.#sleep = options.sleep ?? sleep;
   }
 
   url(path: string, query?: Query): URL {
@@ -52,18 +91,36 @@ export class Http {
     return url;
   }
 
-  async send(method: string, path: string, headers: Record<string, string>, options: RequestOptions = {}): Promise<Response> {
-    const hasBody = options.body !== undefined;
-    const all: Record<string, string> = { accept: 'application/json', ...headers, ...(hasBody ? { 'content-type': 'application/json' } : {}) };
-    if (options.idempotencyKey) all['idempotency-key'] = options.idempotencyKey;
+  headers(options: RequestOptions): Record<string, string> {
+    const headers: Record<string, string> = { accept: 'application/json', authorization: this.#authorization() };
+    if (options.body !== undefined) headers['content-type'] = 'application/json';
+    if (options.idempotencyKey) headers['idempotency-key'] = options.idempotencyKey;
+    if (options.account) headers['x-hevn-account'] = options.account;
+    return headers;
+  }
+
+  repeatable(method: string, options: RequestOptions): boolean {
+    return options.retry ?? (method === 'GET' || method === 'HEAD' || options.idempotencyKey !== undefined);
+  }
+
+  async send(method: string, path: string, options: RequestOptions = {}): Promise<Response> {
+    const repeatable = this.repeatable(method, options);
+    let delay = Http.BACKOFF_MS;
     for (let attempt = 0; ; attempt += 1) {
       const response = await this.fetch(this.url(path, options.query), {
         method,
-        headers: all,
-        body: hasBody ? JSON.stringify(options.body) : undefined,
+        headers: this.headers(options),
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       });
-      if (response.status !== 429 || attempt >= Http.MAX_RATE_LIMIT_RETRIES) return response;
-      await sleep(Http.retryAfter(response));
+      if (attempt >= this.maxRetries) return response;
+      if (response.status === 429) {
+        await this.#sleep(Http.retryAfter(response));
+      } else if (repeatable && Http.TRANSIENT_STATUS.has(response.status)) {
+        await this.#sleep(Math.max(Http.retryAfter(response, 0), delay));
+        delay = Math.min(delay * 2, Http.BACKOFF_CAP_MS);
+      } else {
+        return response;
+      }
     }
   }
 
@@ -74,127 +131,16 @@ export class Http {
       try {
         body = JSON.parse(text);
       } catch {
-        body = { error: { code: 'internal_error', message: text.slice(0, 200) } };
+        body = { error: { code: HevnApiError.fallbackCode(response.status), message: text.slice(0, 200) } };
       }
     }
     if (!response.ok) throw new HevnApiError(response.status, body, response.headers.get('x-request-id'));
     return body as T;
   }
 
-  async post<T>(path: string, body: unknown, headers: Record<string, string> = {}): Promise<T> {
-    return this.json<T>(await this.send('POST', path, headers, { body }));
-  }
-
-  static retryAfter(response: Response): number {
+  static retryAfter(response: Response, fallback = 1000): number {
     const seconds = Number(response.headers.get('retry-after'));
-    return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 1000;
-  }
-}
-
-export interface SessionOptions {
-  http: Http;
-  key: DeveloperKey;
-  email: string;
-  verifier: IntentVerifier;
-  refreshToken?: string;
-  now?: () => number;
-}
-
-export class Session {
-  static readonly REMINT_BEFORE_MS = 60_000;
-  static readonly PROOF_TTL_MS = 120_000;
-
-  readonly email: string;
-  #tokens: Partial<Tokens> = {};
-  #expiresAt = 0;
-  #pending: Promise<string> | null = null;
-  readonly #http: Http;
-  readonly #key: DeveloperKey;
-  readonly #verifier: IntentVerifier;
-  readonly #now: () => number;
-
-  constructor(options: SessionOptions) {
-    this.#http = options.http;
-    this.#key = options.key;
-    this.#verifier = options.verifier;
-    this.#now = options.now ?? Date.now;
-    this.email = Session.normalizeEmail(options.email);
-    if (options.refreshToken) this.#tokens.refreshToken = options.refreshToken;
-  }
-
-  static normalizeEmail(email: string): string {
-    const trimmed = email.trim().normalize('NFC');
-    const at = trimmed.lastIndexOf('@');
-    if (at <= 0) throw new TypeError(`${email} is not an email address`);
-    return `${trimmed.slice(0, at)}@${trimmed.slice(at + 1).toLowerCase()}`;
-  }
-
-  get userId(): ClientId | undefined {
-    return this.#tokens.userId;
-  }
-
-  get refreshToken(): string | undefined {
-    return this.#tokens.refreshToken;
-  }
-
-  token(force = false): Promise<string> {
-    if (!force && this.#tokens.accessToken && this.#now() < this.#expiresAt - Session.REMINT_BEFORE_MS) {
-      return Promise.resolve(this.#tokens.accessToken);
-    }
-    this.#pending ??= this.mint().finally(() => {
-      this.#pending = null;
-    });
-    return this.#pending;
-  }
-
-  async login(): Promise<Tokens> {
-    const nonce = randomInt(1, 2 ** 48 - 1);
-    const requestExpiry = this.#now() + Session.PROOF_TTL_MS;
-    const proof = Buffer.from(`hevn-developer-key-login:${this.email}:${nonce}:${requestExpiry}`, 'utf8');
-    const challenge = await this.#http.post<LoginChallenge>('/auth/challenge', {
-      email: this.email,
-      publicKey: this.#key.publicKey,
-      nonce,
-      requestExpiry,
-      signature: this.#key.signBytes(proof),
-    });
-    const decoded = this.#verifier.login(challenge, { email: this.email, nonce, requestExpiry });
-    const tokens = await this.#http.post<Tokens>('/auth/token', {
-      challengeId: challenge.challengeId,
-      signature: this.#key.signBytes(decoded.bytes),
-      publicKey: this.#key.publicKey,
-    });
-    this.store(tokens);
-    return tokens;
-  }
-
-  async refresh(): Promise<Tokens> {
-    const refreshToken = this.#tokens.refreshToken;
-    if (!refreshToken) return this.login();
-    const minted = await this.#http.post<Omit<Tokens, 'refreshToken'> & { refreshToken?: string }>(
-      '/auth/refresh',
-      {},
-      { authorization: `Bearer ${refreshToken}` },
-    );
-    const tokens = { ...minted, refreshToken: minted.refreshToken ?? refreshToken };
-    this.store(tokens);
-    return tokens;
-  }
-
-  private async mint(): Promise<string> {
-    if (!this.#tokens.refreshToken) return (await this.login()).accessToken;
-    try {
-      return (await this.refresh()).accessToken;
-    } catch (error) {
-      if (!(error instanceof HevnApiError) || (error.status !== 401 && error.status !== 403)) throw error;
-      this.#tokens = {};
-      return (await this.login()).accessToken;
-    }
-  }
-
-  private store(tokens: Tokens): void {
-    this.#tokens = { ...tokens };
-    this.#expiresAt = this.#now() + tokens.expiresIn * 1000;
+    return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : fallback;
   }
 }
 
@@ -204,6 +150,10 @@ export interface PollOptions {
   capMs?: number;
 }
 
+export class PollTimeout extends Error {
+  override name = 'PollTimeout';
+}
+
 export async function pollUntil<T>(read: () => Promise<T>, done: (value: T) => boolean, options: PollOptions = {}): Promise<T> {
   const { deadlineMs = 120_000, firstMs = 1_000, capMs = 8_000 } = options;
   const until = Date.now() + deadlineMs;
@@ -211,7 +161,7 @@ export async function pollUntil<T>(read: () => Promise<T>, done: (value: T) => b
   for (;;) {
     const value = await read();
     if (done(value)) return value;
-    if (Date.now() > until) throw new Error(`Polling did not finish within ${deadlineMs}ms`);
+    if (Date.now() > until) throw new PollTimeout(`Polling did not finish within ${deadlineMs}ms`);
     await sleep(delay + Math.random() * (delay / 2));
     delay = Math.min(delay * 2, capMs);
   }

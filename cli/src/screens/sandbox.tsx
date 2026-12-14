@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { useState } from 'react';
 import { Text } from 'ink';
-import type { Rail } from '@hevn/dapi-sdk';
+import type { Rail } from '../desk.ts';
 
 import { Form, Load, Select, Submit } from '../controls.tsx';
 import { Amount, Desk, type AccountRow } from '../desk.ts';
@@ -72,7 +72,7 @@ export function SandboxScreen({ intent }: ScreenProps) {
           label={`Sending ${Money.show(view.amount)} ${view.account.token} of test funds`}
           run={() => desk.faucet(view.account, view.amount, view.idempotencyKey)}
           onDone={(credit) => {
-            toast(credit.status === 'settled' ? 'ok' : 'warn', `Faucet ${credit.status}: ${Money.show(credit.credited ?? credit.amount)} ${credit.token}`);
+            toast(credit.status === 'failed' ? 'warn' : 'ok', `Faucet ${credit.status}: ${Money.show(credit.amount)} ${credit.currency}`);
             menu();
           }}
           onCancel={menu}
@@ -90,7 +90,7 @@ export function SandboxScreen({ intent }: ScreenProps) {
         >
           {(rails) => (
             <Select
-              choices={rails.map((rail) => ({ value: rail, label: Desk.bankLabel(rail), hint: rail.requisites?.bankName ?? '' }))}
+              choices={rails.map((rail) => ({ value: rail, label: Desk.bankLabel(rail), hint: String(rail.requisites?.bankName ?? '') }))}
               onSelect={(rail) => setView({ mode: 'wireForm', rail })}
               onCancel={() => setView({ mode: 'wire' })}
               empty="This account has no active bank details yet. Request them in Deposit first"
@@ -123,10 +123,7 @@ export function SandboxScreen({ intent }: ScreenProps) {
           label={`Playing a ${view.rail.method} transfer of ${Money.show(amount)} ${view.rail.currency}`}
           run={() => desk.wire(view.rail.id ?? '', { amount, remitter, paymentReference }, view.idempotencyKey)}
           onDone={(credit) => {
-            toast(
-              credit.status === 'settled' ? 'ok' : 'warn',
-              `Transfer ${credit.status}: credited ${Money.show(credit.credited ?? credit.amount)} ${credit.token}`,
-            );
+            toast(credit.status === 'failed' ? 'warn' : 'ok', `Transfer ${credit.status}: credited ${Money.show(credit.amount)} ${credit.currency}`);
             menu();
           }}
           onCancel={menu}

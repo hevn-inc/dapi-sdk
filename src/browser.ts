@@ -16,6 +16,13 @@ export interface HevnConnectRunOptions {
   email?: string;
 }
 
+export interface SessionLike {
+  url: string;
+  expiresAt?: string;
+}
+
+export type SessionInput = string | SessionLike;
+
 export interface LinkResult {
   code: string;
 }
@@ -23,6 +30,7 @@ export interface LinkResult {
 export interface SignResult {
   status: string;
   payoutId: string;
+  quoteId: string;
   reference: string | null;
 }
 
@@ -91,22 +99,24 @@ export class HevnConnectWindow {
     this.appOrigin = appUrl ? new URL(appUrl).origin : null;
   }
 
-  async link(sessionUrl: string, options: HevnConnectRunOptions = {}): Promise<LinkResult> {
-    const result = await this.run(sessionUrl, options);
+  async link(session: SessionInput, options: HevnConnectRunOptions = {}): Promise<LinkResult> {
+    const result = await this.run(session, options);
     return { code: HevnConnectWindow.required(result, 'code') };
   }
 
-  async sign(sessionUrl: string): Promise<SignResult> {
-    const result = await this.run(sessionUrl);
+  async sign(session: SessionInput): Promise<SignResult> {
+    const result = await this.run(session);
+    const payoutId = HevnConnectWindow.required(result, 'payout');
     return {
       status: HevnConnectWindow.required(result, 'status'),
-      payoutId: HevnConnectWindow.required(result, 'payout'),
+      payoutId,
+      quoteId: payoutId.replace(/^po_/, ''),
       reference: result.reference ?? null,
     };
   }
 
-  async verify(sessionUrl: string, options: HevnConnectRunOptions = {}): Promise<VerifyResult> {
-    const result = await this.run(sessionUrl, options);
+  async verify(session: SessionInput, options: HevnConnectRunOptions = {}): Promise<VerifyResult> {
+    const result = await this.run(session, options);
     return { status: HevnConnectWindow.required(result, 'status') };
   }
 
@@ -114,11 +124,17 @@ export class HevnConnectWindow {
     this.popup.close();
   }
 
-  run(sessionUrl: string, options: HevnConnectRunOptions = {}): Promise<Record<string, string>> {
+  timeout(session: SessionInput): number {
+    const limit = this.options.timeoutMs ?? HevnConnect.TIMEOUT_MS;
+    const expiresAt = typeof session === 'string' || !session.expiresAt ? NaN : Date.parse(session.expiresAt);
+    return Number.isFinite(expiresAt) ? Math.max(0, Math.min(limit, expiresAt - Date.now())) : limit;
+  }
+
+  run(session: SessionInput, options: HevnConnectRunOptions = {}): Promise<Record<string, string>> {
     let url: URL;
     let state: string;
     try {
-      url = new URL(sessionUrl);
+      url = new URL(typeof session === 'string' ? session : session.url);
       state = HevnConnectWindow.nonce(url);
     } catch {
       return Promise.reject(new HevnConnectError('invalid_session', 'The session URL is not a HEVN sign-in session.'));
@@ -137,7 +153,7 @@ export class HevnConnectWindow {
         done();
       };
       const aborted = () => settle(() => reject(new HevnConnectError('aborted')));
-      const timer = window.setTimeout(() => settle(() => reject(new HevnConnectError('timeout'))), this.options.timeoutMs ?? HevnConnect.TIMEOUT_MS);
+      const timer = window.setTimeout(() => settle(() => reject(new HevnConnectError('timeout'))), this.timeout(session));
       this.options.signal?.addEventListener('abort', aborted, { once: true });
       channel.onmessage = (event: MessageEvent<{ state?: string; result?: Record<string, string> }>) => {
         if (event.data?.state !== state || !event.data.result) return;

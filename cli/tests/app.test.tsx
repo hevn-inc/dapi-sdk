@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { DeveloperKey, ENVIRONMENTS, HevnApiError, type Contact, type PayoutPreview, type SwapQuote } from '@hevn/dapi-sdk';
+import { ENVIRONMENTS, HevnApiError, SigningKey, type Contact, type SwapQuote } from '@hevn/dapi-sdk';
 
 import { DemoBackend } from '../fixtures/demo.ts';
 import { Commands } from '../src/commands.ts';
-import { Amount, Desk, Failure, type AccountRow } from '../src/desk.ts';
+import { Amount, Desk, Failure, type AccountRow, type Estimate } from '../src/desk.ts';
 import { Launch } from '../src/launch.tsx';
 import { Orders } from '../src/screens/send.tsx';
 import { Flow, Money } from '../src/money.ts';
@@ -50,7 +50,7 @@ describe('shell', () => {
   });
 
   it('treats the production host as production whatever the environment is called', () => {
-    const desk = new Desk({ key: DeveloperKey.generate(), email: 'a@b.co', environment: { ...ENVIRONMENTS.sandbox, apiUrl: ENVIRONMENTS.production.apiUrl } });
+    const desk = new Desk({ apiKey: 'k', signingKey: SigningKey.generate(), environment: { ...ENVIRONMENTS.sandbox, apiUrl: ENVIRONMENTS.production.apiUrl } });
     assert.equal(desk.production, true);
   });
 
@@ -120,7 +120,7 @@ describe('signing through the real SDK', () => {
     const stage = await Stage.open({ start: { section: 'send' } });
     await stage.toSigning(TO_SUB, '25');
     const prompt = stage.frame();
-    assert.match(prompt, /Sign with your developer key\? · Move between your accounts/);
+    assert.match(prompt, /Sign with your signing key\? · Move between your accounts/);
     assert.match(prompt, new RegExp(`From address\\s+${DemoBackend.WALLET}`));
     assert.match(prompt, new RegExp(`To address\\s+${SUB_ADDRESS}`));
     assert.match(prompt, /Amount\s+25\.00 USDC/);
@@ -128,7 +128,7 @@ describe('signing through the real SDK', () => {
     await stage.press(escape);
     assert.match(stage.frame(), /Cancelled\. Nothing was signed\./);
     assert.match(stage.frame(), /REVIEW · MOVE BETWEEN YOUR ACCOUNTS/);
-    assert.equal(stage.backend.sent('/swaps').length, 0);
+    assert.equal(stage.backend.sent('/moves/quote/submit').length, 0);
     stage.close();
   });
 
@@ -138,42 +138,40 @@ describe('signing through the real SDK', () => {
     stage.view.stdin.write(enter);
     stage.view.stdin.write(enter);
     await stage.wait(300);
-    const [open] = stage.backend.sent('/swaps');
+    const [open] = stage.backend.sent('/moves/quote');
     assert.deepEqual(
-      { sourceAccount: open.body?.sourceAccount, destinationAccount: open.body?.destinationAccount, amount: open.body?.amount },
-      { sourceAccount: 'USDC', destinationAccount: 'acc_inv1042', amount: '25' },
+      { from: open.body?.from, to: open.body?.to, fromToken: open.body?.fromToken, amount: open.body?.amount },
+      { from: 'hevn', to: 'acc_inv1042', fromToken: 'USDC', amount: 25 },
     );
-    assert.match(String(open.idempotencyKey), /^[0-9a-f-]{36}$/);
-    assert.equal(stage.backend.sent('/swaps').length, 1);
-    const confirms = stage.backend.calls.filter((call) => call.path.endsWith('/confirm'));
+    assert.match(String(stage.desk.signed.values().next().value), /^[0-9a-f-]{36}$/);
+    assert.equal(stage.backend.sent('/moves/quote/submit').length, 1);
+    const confirms = stage.backend.calls.filter((call) => call.path === '/signing/submit');
     assert.equal(confirms.length, 1);
-    assert.ok(stage.desk.hevn.key.matches(String(confirms[0].body?.publicKey)));
+    assert.equal(confirms[0].body?.signingPublicKey, stage.desk.hevn.signingKey?.publicKey);
     assert.match(stage.frame(), /Signed as\s+An exact debit, checked against what you approved/);
     assert.match(stage.frame(), /✓ Settle\s+done/);
     assert.equal(stage.backend.balanceOf('acc_inv1042'), '12505.00');
     stage.close();
   });
 
-  it('refuses a debit for another amount, and a retry after it reuses the idempotency key', async () => {
+  it('refuses a debit for another amount, and a retry signs the same booked quote again', async () => {
     const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => (backend.script.debitAmount = '26') });
     await stage.toSigning(TO_SUB, '25');
     await stage.press(enter);
     await stage.wait(300);
-    assert.match(stage.frame(), /Refused to sign \(debit_mismatch\)/);
+    assert.match(stage.frame(), /Refused to sign \(operation_mismatch\)/);
     assert.match(stage.frame(), /✗ Verify and sign\s+nothing was signed/);
     assert.equal(stage.confirms(), 0);
     stage.backend.script.debitAmount = undefined;
     await stage.press('r');
     await stage.wait(300);
-    const keys = stage.backend.sent('/swaps').map((call) => call.idempotencyKey);
-    assert.equal(keys.length, 2);
-    assert.equal(keys[0], keys[1]);
+    assert.deepEqual([stage.backend.sent('/moves/quote').length, stage.backend.sent('/signing/payload').length, stage.confirms()], [2, 2, 1]);
     assert.match(stage.frame(), /✓ Settle\s+done/);
     stage.close();
   });
 
   it('refuses an intent where only an exact debit is legitimate', async () => {
-    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => (backend.script.authorization = 'intent') });
+    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => (backend.script.mode = 'message_signature') });
     await stage.toSigning(TO_VAULT, '40', [enter, enter]);
     assert.match(stage.frame(), /Address\s+0x52e7B0a9C3d418F6a07E2b95D1c8A4f306B9e7D1/);
     await stage.press(enter);
@@ -184,7 +182,7 @@ describe('signing through the real SDK', () => {
   });
 
   it('signs an intent for a bank payout from the main account without claiming an exact debit', async () => {
-    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => (backend.script.authorization = 'intent') });
+    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => (backend.script.mode = 'message_signature') });
     await stage.toSigning(TO_BANK, '4200.5', [enter, enter]);
     const prompt = stage.frame();
     assert.match(prompt, /IBAN\s+FR7630006000011234567890189/);
@@ -195,27 +193,34 @@ describe('signing through the real SDK', () => {
     assert.doesNotMatch(prompt, /debits exactly/);
     await stage.press(enter);
     await stage.wait(300);
-    assert.equal(stage.backend.sent('/payouts')[0].body?.bankId, 'bnk_eu');
+    assert.equal(stage.backend.sent('/payouts/quote')[0].body?.bankAccountId, 'bnk_eu');
     assert.match(stage.frame(), /Signed as\s+An order bound to your main account, amount as quoted/);
     stage.close();
   });
 
-  it('labels a payment that needed no signature and flags terms that differ from the approval', async () => {
-    const stage = await Stage.open({
+  it('labels a payment filed for approval as not signed, and refuses booked terms that differ from the order', async () => {
+    const proposed = await Stage.open({
       start: { section: 'send' },
-      prepare: (backend) => Object.assign(backend.script, { authorization: 'none', quoteAmount: '41' }),
+      prepare: (backend) => backend.script.prepares.push([200, { outcome: 'proposal', proposal: { id: 'prp_1', status: 'pending' } }]),
     });
-    await stage.toSigning(TO_VAULT, '40', [enter, enter]);
-    await stage.press(enter);
-    await stage.wait(300);
-    assert.match(stage.frame(), /Signed as\s+Sent without a signature/);
-    assert.match(stage.frame(), /Booked terms differ: quote\.fromAmount is 41, expected 40/);
-    assert.equal(stage.confirms(), 0);
-    stage.close();
+    await proposed.toSigning(TO_VAULT, '40', [enter, enter]);
+    await proposed.press(enter);
+    await proposed.wait(300);
+    assert.match(proposed.frame(), /Signed as\s+Not signed: filed as a transfer request/);
+    assert.equal(proposed.confirms(), 0);
+    proposed.close();
+
+    const differs = await Stage.open({ start: { section: 'send' }, prepare: (backend) => (backend.script.quoteAmount = '41') });
+    await differs.toSigning(TO_VAULT, '40', [enter, enter]);
+    await differs.press(enter);
+    await differs.wait(300);
+    assert.match(differs.frame(), /Refused to sign \(quote_mismatch\)/);
+    assert.equal(differs.backend.sent('/signing/payload').length, 0);
+    differs.close();
   });
 
-  it('keeps the key when the outcome is unknown, across leaving the screen, and retries with it', async () => {
-    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.confirms.push('drop') });
+  it('keeps the booked payment when the outcome is unknown, across leaving the screen, and retries it', async () => {
+    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.submits.push('drop') });
     await stage.toSigning(TO_SUB, '25');
     await stage.press(enter);
     await stage.wait(300);
@@ -234,10 +239,9 @@ describe('signing through the real SDK', () => {
     assert.match(stage.frame(), /Outcome unknown/);
     await stage.press('r');
     await stage.wait(300);
-    const keys = stage.backend.sent('/swaps').map((call) => call.idempotencyKey);
-    assert.equal(keys.length, 2);
-    assert.equal(keys[0], keys[1]);
-    assert.match(stage.frame(), new RegExp(`Request key\\s+${keys[0]}`));
+    const key = [...stage.desk.signed][0];
+    assert.deepEqual([stage.backend.sent('/moves/quote').length, stage.backend.sent('/moves/quote/submit').length], [2, 1]);
+    assert.match(stage.frame(), new RegExp(`Request key\\s+${key}`));
     assert.match(stage.frame(), /✓ Settle\s+done/);
     assert.equal(stage.backend.balanceOf('acc_inv1042'), '12505.00');
     stage.close();
@@ -247,12 +251,12 @@ describe('signing through the real SDK', () => {
     const stage = await Stage.open({ start: { section: 'send' }, armMs: 500 });
     await stage.toSigning(TO_SUB, '25');
     await stage.press(enter);
-    assert.equal(stage.backend.sent('/swaps').length, 0);
+    assert.equal(stage.backend.sent('/moves/quote/submit').length, 0);
     assert.match(stage.frame(), /Press Enter to sign and send/);
     await stage.wait(500);
     await stage.press(enter);
     await stage.wait(300);
-    assert.equal(stage.backend.sent('/swaps').length, 1);
+    assert.equal(stage.backend.sent('/moves/quote/submit').length, 1);
     stage.close();
   });
 
@@ -262,10 +266,10 @@ describe('signing through the real SDK', () => {
     assert.match(exact.frame(), /PRODUCTION, real money/);
     assert.match(exact.frame(), /Press y to sign and send/);
     await exact.press(enter);
-    assert.equal(exact.backend.sent('/swaps').length, 0);
+    assert.equal(exact.backend.sent('/moves/quote/submit').length, 0);
     await exact.press('y');
     await exact.wait(300);
-    assert.equal(exact.backend.sent('/swaps').length, 1);
+    assert.equal(exact.backend.sent('/moves/quote/submit').length, 1);
     exact.close();
 
     const quoted = await Stage.open({ start: { section: 'send' }, demo: { production: true } });
@@ -274,11 +278,11 @@ describe('signing through the real SDK', () => {
     await quoted.press('y', enter);
     await quoted.type('4200');
     await quoted.press(enter);
-    assert.equal(quoted.backend.sent('/payouts').length, 0);
+    assert.equal(quoted.backend.sent('/payouts/quote').length, 0);
     await quoted.type('4200.50');
     await quoted.press(enter);
     await quoted.wait(300);
-    assert.equal(quoted.backend.sent('/payouts').length, 1);
+    assert.equal(quoted.backend.sent('/payouts/quote').length, 1);
     quoted.close();
   });
 
@@ -289,8 +293,11 @@ describe('signing through the real SDK', () => {
     assert.match(stage.frame(), /refused unless it debits exactly 40\.00 USDC/);
     await stage.press(enter);
     await stage.wait(300);
-    const [open] = stage.backend.sent('/payouts');
-    assert.deepEqual({ sourceAccount: open.body?.sourceAccount, bankId: open.body?.bankId }, { sourceAccount: 'acc_inv1042', bankId: 'bnk_usacc_inv1042' });
+    const [open] = stage.backend.sent('/payouts/quote');
+    assert.deepEqual(
+      { sourceAccount: open.body?.sourceAccount, bankId: open.body?.bankAccountId },
+      { sourceAccount: 'acc_inv1042', bankId: 'bnk_usacc_inv1042' },
+    );
     assert.match(stage.frame(), /✓ Settle\s+done/);
     stage.close();
   });
@@ -304,7 +311,7 @@ describe('signing through the real SDK', () => {
     assert.match(stage.frame(), /THIS SUB ACCOUNT HAS NO BANK ACCOUNT FOR THIS PAYMENT/);
     assert.doesNotMatch(stage.frame(), /REVIEW/);
     await stage.press(enter);
-    assert.equal(stage.backend.sent('/payouts').length + stage.backend.sent('/payouts/preview').length, 0);
+    assert.equal(stage.backend.sent('/payouts/quote').length + stage.backend.sent('/payouts/quote/dry_run').length, 0);
     await stage.press('d');
     await stage.wait(200);
     assert.match(stage.frame(), /DEPOSIT INTO INVESTOR-2077 · USDC/);
@@ -313,16 +320,15 @@ describe('signing through the real SDK', () => {
 
   it('is backed by an API that enforces the bank rule for account sources', async () => {
     const { own } = DemoBackend.desk({ now: () => Stage.NOW }).desk.hevn;
-    const book = (sourceAccount: 'USDC' | `acc_${string}`, bankId: string | undefined, idempotencyKey: string) =>
-      own.payouts.create({ contactId: 'ct_ardenne', amount: '10', sourceAccount, bankId }, { idempotencyKey });
-    await assert.rejects(book('acc_inv1042', undefined, 'k1'), { status: 422, code: 'payout_bank_required' });
-    await assert.rejects(book('acc_inv1042', 'bnk_eu', 'k2'), { status: 409, code: 'payout_bank_mismatch' });
-    await assert.rejects(book('USDC', 'bnk_usacc_inv1042', 'k3'), { status: 409, code: 'payout_bank_mismatch' });
-    assert.equal((await book('acc_inv1042', 'bnk_usacc_inv1042', 'k4')).status, 'awaitingSignature');
-    await assert.rejects(book('USDC', undefined, 'k5'), { status: 422, code: 'payout_bank_required' });
-    await assert.rejects(book('USDC', 'bnk_nope', 'k6'), { status: 400, code: 'invalid_request' });
-    assert.equal((await book('USDC', 'bnk_eu', 'k7')).status, 'awaitingSignature');
-    await assert.rejects(book('USDC', 'bnk_us', 'k7'), { status: 409, code: 'idempotency_key_reused' });
+    const book = (sourceAccount: 'USDC' | `acc_${string}`, bankAccountId: string | undefined) =>
+      own.payouts.quote({ contactId: 'ct_ardenne', amount: 10, sourceAccount, bankAccountId });
+    await assert.rejects(book('acc_inv1042', undefined), { status: 422, code: 'payout_bank_required' });
+    await assert.rejects(book('acc_inv1042', 'bnk_eu'), { status: 409, code: 'payout_bank_mismatch' });
+    await assert.rejects(book('USDC', 'bnk_usacc_inv1042'), { status: 409, code: 'payout_bank_mismatch' });
+    assert.match((await book('acc_inv1042', 'bnk_usacc_inv1042')).quoteId, /^po_demo/);
+    await assert.rejects(book('USDC', undefined), { status: 422, code: 'payout_bank_required' });
+    await assert.rejects(book('USDC', 'bnk_nope'), { status: 400, code: 'invalid_request' });
+    assert.match((await book('USDC', 'bnk_eu')).quoteId, /^po_demo/);
     assert.match(
       Failure.line(new HevnApiError(422, DemoBackend.refusal('payout_bank_required', 'x'))),
       /^A payout to a bank recipient must name the bank account it goes through \(payout_bank_required, HTTP 422\)$/,
@@ -355,13 +361,13 @@ describe('signing through the real SDK', () => {
   it('will not offer to sign a bank payout that could not be priced', async () => {
     const stage = await Stage.open({
       start: { section: 'send' },
-      prepare: (backend) => backend.script.previews.push([422, DemoBackend.refusal('payout_not_available', 'No price for this method')]),
+      prepare: (backend) => backend.script.estimates.push([422, DemoBackend.refusal('payout_not_available', 'No price for this method')]),
     });
     await stage.toSigning(TO_BANK, '4200.5', [enter, enter]);
     await stage.press(enter);
     assert.match(stage.frame(), /No price for this method \(payout_not_available, HTTP 422\)/);
-    assert.doesNotMatch(stage.frame(), /Sign with your developer key/);
-    assert.equal(stage.backend.sent('/payouts').length, 0);
+    assert.doesNotMatch(stage.frame(), /Sign with your signing key/);
+    assert.equal(stage.backend.sent('/payouts/quote').length, 0);
     stage.close();
   });
 
@@ -378,19 +384,19 @@ describe('signing through the real SDK', () => {
     await stage.type('99999999');
     assert.match(stage.frame(), /The account holds only 48,210\.55/);
     await stage.press(enter);
-    assert.equal(stage.backend.calls.filter((call) => call.path === '/swaps/preview').length, 0);
+    assert.equal(stage.backend.calls.filter((call) => call.path === '/moves/quote').length, 0);
     stage.close();
   });
 });
 
 describe('unresolved payments', () => {
-  it('keeps the outcome unknown when a retry fails before confirm, then shows the real status of the same payment', async () => {
-    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.confirms.push('drop') });
+  it('keeps the outcome unknown when a retry fails before signing, then signs the same payment once it can', async () => {
+    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.submits.push('drop') });
     await stage.toSigning(TO_SUB, '25');
     await stage.press(enter);
     await stage.wait(300);
     assert.match(stage.frame(), /Outcome unknown/);
-    stage.backend.script.opens.push([503, DemoBackend.refusal('service_unavailable', 'Try again shortly')]);
+    stage.backend.script.prepares.push([500, DemoBackend.refusal('internal_error', 'Try again shortly')]);
     await stage.press('r');
     await stage.wait(300);
     assert.match(stage.frame(), /Outcome unknown/);
@@ -398,19 +404,18 @@ describe('unresolved payments', () => {
     assert.doesNotMatch(stage.frame(), /nothing was signed|Nothing was signed|back to review/);
     await stage.press(escape, enter);
     assert.match(stage.frame(), /RECEIPT · MOVE BETWEEN YOUR ACCOUNTS/);
-    assert.equal(stage.desk.pending?.idempotencyKey, stage.backend.sent('/swaps')[0].idempotencyKey);
-    stage.backend.script.opens.push([409, { error: { code: 'already_funded', message: 'Already funded', details: { transactionHash: '0xf00d' } } }]);
+    assert.ok(stage.desk.signed.has(String(stage.desk.pending?.idempotencyKey)));
     await stage.press('r');
     await stage.wait(300);
     assert.match(stage.frame(), /● Settled/);
-    assert.match(stage.frame(), /Signed as\s+Signed in an earlier attempt of this same payment/);
-    assert.match(stage.frame(), /Transaction\s+0xf00d/);
+    assert.deepEqual([stage.backend.sent('/moves/quote').length, stage.confirms()], [2, 2]);
+    assert.equal(stage.backend.balanceOf('acc_inv1042'), '12505.00');
     assert.equal(stage.desk.pending, null);
     stage.close();
   });
 
   it('labels a replay of a payment whose confirm answer was lost as signed earlier and never confirms twice', async () => {
-    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.confirms.push('lost') });
+    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.submits.push('lost') });
     await stage.toSigning(TO_SUB, '25');
     await stage.press(enter);
     await stage.wait(300);
@@ -436,7 +441,7 @@ describe('unresolved payments', () => {
     await stage.wait(900);
     assert.match(stage.frame(), /● Settled/);
     assert.equal(stage.confirms(), 1);
-    assert.equal(stage.backend.calls.filter((call) => call.method === 'GET' && call.path.startsWith('/swaps/')).length, 4);
+    assert.equal(stage.backend.calls.filter((call) => call.method === 'GET' && call.path.startsWith('/transactions/')).length, 4);
     stage.close();
   });
 
@@ -455,17 +460,17 @@ describe('unresolved payments', () => {
     await stage.wait(1500);
     assert.match(stage.frame(), /RECEIPT · MOVE BETWEEN YOUR ACCOUNTS/);
     assert.match(stage.frame(), /● Settled/);
-    assert.match(stage.frame(), new RegExp(`Request key\\s+${stage.backend.sent('/swaps')[0].idempotencyKey}`));
-    assert.deepEqual([stage.backend.sent('/swaps').length, stage.confirms()], [1, 1]);
+    assert.match(stage.frame(), new RegExp(`Request key\\s+${[...stage.desk.signed][0]}`));
+    assert.deepEqual([stage.backend.sent('/moves/quote/submit').length, stage.confirms()], [1, 1]);
     stage.close();
   });
 
   it('asks before quitting with an unresolved payment and leaves its key behind on exit', async () => {
-    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.confirms.push('drop') });
+    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.submits.push('drop') });
     await stage.toSigning(TO_SUB, '25');
     await stage.press(enter);
     await stage.wait(300);
-    const key = String(stage.backend.sent('/swaps')[0].idempotencyKey);
+    const key = String([...stage.desk.signed][0]);
     await stage.press('q');
     assert.match(stage.frame(), /A payment is not resolved yet/);
     assert.match(stage.frame(), new RegExp(`Request key ${key}`));
@@ -501,14 +506,14 @@ describe('bank accounts', () => {
     await stage.wait(200);
     assert.match(stage.frame(), /THE MAIN ACCOUNT HAS NO BANK ACCOUNT FOR THIS PAYMENT/);
     await stage.press(enter);
-    assert.equal(stage.backend.sent('/payouts').length + stage.backend.sent('/payouts/preview').length, 0);
+    assert.equal(stage.backend.sent('/payouts/quote').length + stage.backend.sent('/payouts/quote/dry_run').length, 0);
     stage.close();
   });
 
   it('reports a failed read of a sub account’s bank accounts as an error, not as having none', async () => {
     const stage = await Stage.open({
       start: { section: 'send', intent: 'acc_inv1042' },
-      prepare: (backend) => backend.script.banks.push([502, DemoBackend.refusal('internal_error', 'Upstream is down')]),
+      prepare: (backend) => backend.script.banks.push([500, DemoBackend.refusal('internal_error', 'Upstream is down')]),
     });
     await stage.press(down, down, enter);
     await stage.type('40');
@@ -552,7 +557,7 @@ describe('other mutations', () => {
   it('opens a sub account by label and asset, and a retry repeats the same request', async () => {
     const stage = await Stage.open({
       start: { section: 'accounts', intent: 'new' },
-      prepare: (backend) => backend.script.opens.push([503, DemoBackend.refusal('service_unavailable', 'Try again shortly')]),
+      prepare: (backend) => backend.script.accounts.push([503, DemoBackend.refusal('service_unavailable', 'Try again shortly')]),
     });
     await stage.type('investor-3001');
     await stage.press(enter, enter);
@@ -560,7 +565,7 @@ describe('other mutations', () => {
     assert.match(stage.frame(), /Try again shortly \(service_unavailable, HTTP 503\)/);
     await stage.press('r');
     await stage.wait(300);
-    const calls = stage.backend.sent('/client/accounts');
+    const calls = stage.backend.sent('/user/accounts');
     assert.equal(calls.length, 2);
     assert.deepEqual(calls[0].body, { kind: 'sub', label: 'investor-3001', asset: 'USDC' });
     assert.deepEqual(calls.at(-1)?.body, calls[0].body);
@@ -609,15 +614,19 @@ describe('rules and helpers', () => {
   const main = row('USDC', 'main', 'USDC', DemoBackend.WALLET);
   const sub = row('acc_a', 'sub', 'USDC', SUB_ADDRESS);
   const quote: SwapQuote = {
-    fromAmount: '5',
+    quoteId: 'sw_1',
+    fromAmount: 5,
     fromCurrency: 'USDC',
-    toAmount: '4.9',
+    toAmount: 4.9,
     toCurrency: 'EURC',
-    rate: '0.98',
-    feeAmount: '0.01',
+    rate: 0.98,
+    feeAmount: 0.01,
     feeCurrency: 'USDC',
-    minimumToAmount: '4.8',
+    minToAmount: 4.8,
+    expiresAt: null,
+    solver: 'demo',
     estimated: true,
+    allQuotes: [],
   };
   const bank = { id: 'ct_b', name: 'Bank', isExternal: true, createdAt: '', bank: { method: 'sepa' } } as Contact;
   const vault = {
@@ -627,7 +636,7 @@ describe('rules and helpers', () => {
     createdAt: '',
     crypto: { chain: 'base', token: 'USDC', address: '0x52e7B0a9C3d418F6a07E2b95D1c8A4f306B9e7D1' },
   } as Contact;
-  const estimate: PayoutPreview = { toAmount: '3.5', toCurrency: 'EUR', minAmount: '1', feeAmount: '0.5', fixedFee: '1.00' };
+  const estimate: Estimate = { toAmount: '3.5', toCurrency: 'EUR', feeAmount: '0.5', fixedFee: '1.00' };
 
   it('allows only a debit wherever the destination is known, and pins the quote elsewhere', () => {
     assert.deepEqual(Desk.expectation({ kind: 'move', source: main, destination: sub, amount: '5', quote }), {
@@ -639,17 +648,17 @@ describe('rules and helpers', () => {
     assert.deepEqual(Desk.expectation({ kind: 'payout', source: main, contact: vault, amount: '5' }).allow, ['debit']);
     assert.deepEqual(Desk.expectation({ kind: 'payout', source: sub, contact: bank, amount: '5', estimate }).allow, ['debit']);
     assert.deepEqual(Desk.expectation({ kind: 'payout', source: main, contact: bank, amount: '5', estimate }), {
-      debit: { token: 'USDC', amount: '5', from: DemoBackend.WALLET, address: undefined },
+      debit: { token: 'USDC', from: DemoBackend.WALLET, address: undefined },
       intent: { smartWallet: DemoBackend.WALLET },
       allow: undefined,
-      quote: { fromAmount: '5', sourceAccount: 'USDC', toAmount: undefined, toCurrency: 'EUR', minToAmount: '3.5', maxFeeAmount: '1.50' },
+      quote: { fromAmount: '5', toCurrency: 'EUR', minToAmount: '3.5', maxFeeAmount: '1.50' },
     });
     assert.deepEqual(Desk.expectation({ kind: 'move', source: main, destination: row('EURC', 'main', 'EURC', DemoBackend.WALLET), amount: '5', quote }).quote, {
       fromAmount: '5',
       fromCurrency: 'USDC',
       toCurrency: 'EURC',
-      minToAmount: '4.8',
-      maxFeeAmount: '0.01',
+      minToAmount: 4.8,
+      maxFeeAmount: 0.01,
     });
   });
 
@@ -700,10 +709,10 @@ describe('rules and helpers', () => {
   });
 
   it('reads settings strictly and never loads an env file on its own', () => {
-    assert.throws(() => Launch.settings({ HEVN_ENV: 'prod', HEVN_EMAIL: 'a@b.co' }), /HEVN_ENV must be sandbox or production, not "prod"/);
-    assert.throws(() => Launch.settings({}), /HEVN_EMAIL is not set/);
-    assert.deepEqual(Launch.settings({ HEVN_EMAIL: 'a@b.co', HEVN_API_URL: 'http://localhost:8010/dapi/v1', HEVN_PRIVY_APP_ID: 'x' }), {
-      email: 'a@b.co',
+    assert.throws(() => Launch.settings({ HEVN_ENV: 'prod', HEVN_API_KEY: 'k' }), /HEVN_ENV must be sandbox or production, not "prod"/);
+    assert.throws(() => Launch.settings({}), /HEVN_API_KEY is not set/);
+    assert.deepEqual(Launch.settings({ HEVN_API_KEY: 'k', HEVN_ACCOUNT: 'cl_1', HEVN_API_URL: 'http://localhost:8010/api/v1', HEVN_PRIVY_APP_ID: 'x' }), {
+      account: 'cl_1',
       overrides: ['API', 'signing app'],
     });
     assert.equal(Launch.envFile(['--no-motion']), null);

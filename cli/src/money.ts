@@ -3,18 +3,27 @@ import { Decimal, type MoneyAmount, type Transaction } from '@hevn/dapi-sdk';
 export class Money {
   static readonly TYPING = /^\d*(\.\d{0,6})?$/;
 
-  static scale(value: MoneyAmount): number {
-    return value.split('.')[1]?.length ?? 0;
+  static text(value: MoneyAmount | null | undefined): string {
+    if (value === null || value === undefined) return '0';
+    try {
+      return Decimal.normalize(value);
+    } catch {
+      return String(value);
+    }
   }
 
-  static fromUnits(units: bigint, scale: number): MoneyAmount {
+  static scale(value: MoneyAmount): number {
+    return (typeof value === 'string' ? value : Money.text(value)).split('.')[1]?.length ?? 0;
+  }
+
+  static fromUnits(units: bigint, scale: number): string {
     const digits = (units < 0n ? -units : units).toString().padStart(scale + 1, '0');
     const whole = digits.slice(0, digits.length - scale);
     const body = scale ? `${whole}.${digits.slice(-scale)}` : whole;
     return units < 0n ? `-${body}` : body;
   }
 
-  static sum(values: MoneyAmount[]): MoneyAmount {
+  static sum(values: MoneyAmount[]): string {
     const scale = Math.max(0, ...values.map((value) => Money.scale(value)));
     return Money.fromUnits(
       values.reduce((total, value) => total + Decimal.toUnits(value, scale), 0n),
@@ -22,7 +31,7 @@ export class Money {
     );
   }
 
-  static portion(value: MoneyAmount, step: number, steps: number): MoneyAmount {
+  static portion(value: MoneyAmount, step: number, steps: number): string {
     const scale = Money.scale(value);
     return Money.fromUnits((Decimal.toUnits(value, scale) * BigInt(step)) / BigInt(steps), scale);
   }
@@ -34,12 +43,12 @@ export class Money {
     return `${negative ? '-' : ''}${grouped}${fraction === undefined ? '' : `.${fraction}`}`;
   }
 
-  static show(value: MoneyAmount): string {
+  static show(value: MoneyAmount | null | undefined): string {
     let text: string;
     try {
-      text = Decimal.normalize(value);
+      text = Decimal.normalize(value ?? 0);
     } catch {
-      return value;
+      return String(value);
     }
     const [whole, fraction = ''] = text.split('.');
     return Money.group(`${whole}.${fraction.padEnd(2, '0')}`);
@@ -56,8 +65,8 @@ export interface FlowSeries {
   days: number;
   incoming: number[];
   outgoing: number[];
-  totalIn: MoneyAmount;
-  totalOut: MoneyAmount;
+  totalIn: string;
+  totalOut: string;
 }
 
 export class Flow {
@@ -80,7 +89,7 @@ export class Flow {
     let used = 0;
     for (const row of settled) {
       const side = Flow.side(row);
-      const age = Math.floor((now - Date.parse(row.createdAt)) / Flow.DAY_MS);
+      const age = Math.floor((now - Date.parse(row.time)) / Flow.DAY_MS);
       if (side?.currency !== currency || !(age >= 0 && age < days)) continue;
       let units: bigint;
       try {

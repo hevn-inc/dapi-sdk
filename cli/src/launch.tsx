@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { render } from 'ink';
-import { DeveloperKey, KeyFormatError } from '@hevn/dapi-sdk';
+import { ApiKey, KeyFormatError, SigningKey } from '@hevn/dapi-sdk';
 
 import { App } from './app.tsx';
 import { Desk } from './desk.ts';
@@ -16,21 +16,22 @@ export class Launch {
     'Usage: hevn [--env-file <path>] [--no-motion]',
     '',
     'Environment (from the process, or from the file named by --env-file):',
-    '  HEVN_KEY_PEM   developer key: the PEM itself or a path to its file',
-    '  HEVN_EMAIL     email of the account the key belongs to',
-    '  HEVN_ENV       sandbox (default) or production',
-    '  HEVN_API_URL   optional, another deployment of the API',
+    '  HEVN_API_KEY          API key from Settings → Agent Controls → API keys',
+    '  HEVN_SIGNING_KEY_PEM  signing key: the PEM itself or a path to its file (needed to send money)',
+    '  HEVN_ACCOUNT          optional, the account UUID or cl_… id the key acts for',
+    '  HEVN_ENV              sandbox (default) or production',
+    '  HEVN_API_URL          optional, another deployment of the API (ends in /api/v1)',
     '  NO_COLOR, HEVN_NO_MOTION, HEVN_ASCII   plain output switches',
   ].join('\n');
 
-  static settings(env: NodeJS.ProcessEnv): { email: string; overrides: string[] } {
+  static settings(env: NodeJS.ProcessEnv): { account: string | undefined; overrides: string[] } {
     const named = env.HEVN_ENV || 'sandbox';
     if (named !== 'sandbox' && named !== 'production') throw new Error(`HEVN_ENV must be sandbox or production, not "${named}"`);
-    if (!env.HEVN_EMAIL) throw new Error('HEVN_EMAIL is not set. Run hevn --help for the variables it reads.');
+    if (!env.HEVN_API_KEY) throw new Error('HEVN_API_KEY is not set. Run hevn --help for the variables it reads.');
     const overrides = Object.keys(Launch.OVERRIDES)
       .filter((name) => env[name])
       .map((name) => Launch.OVERRIDES[name]);
-    return { email: env.HEVN_EMAIL, overrides };
+    return { account: env.HEVN_ACCOUNT || undefined, overrides };
   }
 
   static envFile(args: string[]): string | null {
@@ -47,11 +48,11 @@ export class Launch {
     return file;
   }
 
-  static key(): DeveloperKey {
+  static keys(): { apiKey: ApiKey; signingKey: SigningKey | undefined } {
     try {
-      return DeveloperKey.fromEnv();
+      return { apiKey: ApiKey.fromEnv(), signingKey: SigningKey.fromEnvIfSet() };
     } catch (error) {
-      throw new Error(error instanceof KeyFormatError ? error.message : 'HEVN_KEY_PEM does not point to a readable key file');
+      throw new Error(error instanceof KeyFormatError ? error.message : 'HEVN_SIGNING_KEY_PEM does not point to a readable key file');
     }
   }
 
@@ -63,9 +64,9 @@ export class Launch {
     try {
       const file = Launch.envFile(args);
       if (file) process.loadEnvFile(file);
-      const { email, overrides } = Launch.settings(process.env);
+      const { account, overrides } = Launch.settings(process.env);
       if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('hevn is an interactive app and needs a terminal.');
-      const desk = new Desk({ key: Launch.key(), email, overrides });
+      const desk = new Desk({ ...Launch.keys(), account, overrides });
       const app = render(<App desk={desk} capabilities={Terminal.detect(process.env, args)} />, { alternateScreen: true, exitOnCtrlC: false });
       await app.waitUntilExit();
       for (const line of desk.farewell()) console.error(line);

@@ -29,7 +29,7 @@ export function HomeScreen() {
   const { desk } = useShell();
   return (
     <Load load={async () => ({ holdings: await desk.holdings(), page: await desk.hevn.own.transactions.list({ limit: 50 }) })} placeholder={<HomeSkeleton />}>
-      {({ holdings, page }, reload) => <Dashboard overview={holdings} recent={page.items} reload={reload} />}
+      {({ holdings, page }, reload) => <Dashboard overview={holdings} recent={page.transactions} reload={reload} />}
     </Load>
   );
 }
@@ -70,7 +70,7 @@ function Dashboard({ overview, recent, reload }: { overview: Holdings; recent: T
       <Box flexDirection={viewport.compact ? 'column' : 'row'} gap={viewport.compact ? 0 : 1} flexShrink={0}>
         <Card
           title="Total balance"
-          aside={<StatusPill status={overview.profile.kybStatus ?? 'unknown'} />}
+          aside={<StatusPill status={overview.profile.status} />}
           flexGrow={1}
           flexBasis={viewport.compact ? undefined : 0}
           flexShrink={0}

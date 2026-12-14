@@ -1,9 +1,9 @@
 import { Box, Text } from 'ink';
-import type { Contact, Rail, Transaction } from '@hevn/dapi-sdk';
+import type { Contact, Transaction } from '@hevn/dapi-sdk';
 
 import type { Choice } from '../controls.tsx';
 import { Load } from '../controls.tsx';
-import type { AccountRow } from '../desk.ts';
+import type { AccountRow, Rail } from '../desk.ts';
 import { Flow, Format, Money } from '../money.ts';
 import { useShell } from '../shell.ts';
 import { Card, Field, Pill, useLook, type Tone } from '../ui.tsx';
@@ -14,6 +14,7 @@ export class Describe {
     settled: 'ok',
     active: 'ok',
     approved: 'ok',
+    verified: 'ok',
     completed: 'ok',
     pending: 'warn',
     submitted: 'warn',
@@ -22,6 +23,7 @@ export class Describe {
     awaitingFunds: 'warn',
     awaitingSignature: 'warn',
     inReview: 'warn',
+    unverified: 'warn',
     rfi: 'warn',
     failed: 'bad',
     rejected: 'bad',
@@ -65,7 +67,7 @@ export class Describe {
   static destination(contact: Contact): [string, string][] {
     const bank = contact.bank as { method?: string; currency?: string; bankName?: string | null; fields?: Record<string, unknown> } | null | undefined;
     const rows: [string, string][] = [['Type', Describe.contactType(contact)]];
-    if (contact.crypto) rows.push(['Address', contact.crypto.address], ['Network', `${contact.crypto.chain ?? ''} · ${contact.crypto.token ?? ''}`]);
+    if (contact.crypto) rows.push(['Address', contact.crypto.address ?? ''], ['Network', `${contact.crypto.chain ?? ''} · ${contact.crypto.token ?? ''}`]);
     for (const [name, value] of Object.entries(bank?.fields ?? {}))
       if (typeof value === 'string' && value) rows.push([Describe.FIELD_NAMES[name] ?? Format.words(name), value]);
     if (bank?.bankName) rows.push(['Bank', bank.bankName]);
@@ -107,7 +109,7 @@ export function ActivityList({ rows, limit }: { rows: Transaction[]; limit: numb
           </Box>
           <Box flexGrow={1} flexBasis={0}>
             <Text dimColor wrap="truncate">
-              {row.counterparty ?? row.paymentReference ?? ''}
+              {row.name ?? row.paymentReference ?? ''}
             </Text>
           </Box>
           <Box flexShrink={0}>
@@ -116,7 +118,7 @@ export function ActivityList({ rows, limit }: { rows: Transaction[]; limit: numb
             </Text>
           </Box>
           <Box width={8} flexShrink={0} justifyContent="flex-end">
-            <Text dimColor>{Format.ago(row.createdAt, now())}</Text>
+            <Text dimColor>{Format.ago(row.time, now())}</Text>
           </Box>
         </Box>
       ))}
@@ -126,7 +128,7 @@ export function ActivityList({ rows, limit }: { rows: Transaction[]; limit: numb
 
 export function RailCard({ rail }: { rail: Rail }) {
   const { desk } = useShell();
-  const requisites = rail.requisites;
+  const requisites = rail.requisites as { holder?: unknown; bankName?: string; fields?: Record<string, unknown>; paymentReference?: string } | null;
   const holder = requisites?.holder as { businessName?: string; firstName?: string; lastName?: string } | undefined;
   const holderName = holder?.businessName ?? [holder?.firstName, holder?.lastName].filter(Boolean).join(' ');
   return (
@@ -147,7 +149,7 @@ export function RailCard({ rail }: { rail: Rail }) {
               {requisites.bankName}
             </Field>
           ) : null}
-          {Object.entries(requisites.fields)
+          {Object.entries(requisites.fields ?? {})
             .filter(([, value]) => typeof value === 'string' && value)
             .map(([name, value]) => (
               <Field key={name} label={Format.words(name)} width={16}>
@@ -161,13 +163,14 @@ export function RailCard({ rail }: { rail: Rail }) {
           ) : null}
         </>
       ) : null}
-      {rail.minimumDeposit ? <Field label="Minimum" width={16}>{`${Money.show(rail.minimumDeposit)} ${rail.currency}`}</Field> : null}
+      {rail.minimumDeposit ? <Field label="Minimum" width={16}>{`${Money.show(String(rail.minimumDeposit))} ${rail.currency}`}</Field> : null}
       {rail.blockers.map((blocker) => (
         <Field key={blocker.code} label="Waits on" width={16} tone="warn">
-          {blocker.message}
+          {String(blocker.message ?? Format.words(blocker.code))}
         </Field>
       ))}
-      {!desk.production && rail.blockers.some((blocker) => /kyb|verif/i.test(`${blocker.code} ${blocker.field} ${blocker.message}`)) ? (
+      {!desk.production &&
+      rail.blockers.some((blocker) => /kyb|verif/i.test(`${blocker.code} ${String(blocker.field ?? '')} ${String(blocker.message ?? '')}`)) ? (
         <Text dimColor>Sandbox: verify this account yourself with /verify.</Text>
       ) : null}
     </Box>

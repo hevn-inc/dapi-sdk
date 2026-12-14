@@ -93,12 +93,13 @@ export interface Transaction {
   isIncome: boolean;
   from?: TransactionSide | null;
   to?: TransactionSide | null;
-  counterparty: string | null;
-  paymentReference: string | null;
-  txHash: string | null;
-  createdAt: string;
+  name?: string | null;
+  paymentReference?: string | null;
+  txHash?: string | null;
+  time: string;
 }
 
 export interface TransactionPage {
-  items: Transaction[];
+  transactions: Transaction[];
+  total: number;
 }

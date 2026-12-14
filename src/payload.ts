@@ -17,8 +17,7 @@ export type RefusalCode =
   | 'transfer_mismatch'
   | 'account_mismatch'
   | 'quote_mismatch'
-  | 'challenge_mismatch'
-  | 'escrow_mismatch';
+  | 'unsupported_mode';
 
 export class IntentRefused extends Error {
   override name = 'IntentRefused';

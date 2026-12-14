@@ -1,4 +1,4 @@
-import { DeveloperKey, Hevn, type ConnectClient } from '@hevn/dapi-sdk';
+import { Hevn, type ConnectClient } from '@hevn/dapi-sdk';
 import { NextResponse, type NextRequest } from 'next/server';
 
 import { CallLog } from './calls';
@@ -21,7 +21,7 @@ export class Refusal extends Error {
     if (error instanceof Refusal) return error;
     if (error instanceof Error && error.name === 'HevnApiError') {
       const { status, code, message, details } = error as Error & { status: number; code: string; details: unknown };
-      // A 401 from HEVN means the partner key is wrong, not that this visitor is signed out.
+      // A 401 from HEVN means the partner's API key is wrong, not that this visitor is signed out.
       return new Refusal(status === 401 ? 502 : status, code, message, details);
     }
     console.error(error);
@@ -40,7 +40,7 @@ export class Exchange {
     private readonly connect: () => Hevn,
   ) {}
 
-  /** The developer's own HEVN session, for calls made as the partner rather than as a client. */
+  /** The developer's own HEVN client, for calls made as the partner rather than as a client. */
   get partner(): Hevn {
     return this.connect();
   }
@@ -86,9 +86,9 @@ export class Router {
     return this.add('POST', pattern, handler);
   }
 
-  /** The developer's own HEVN session, signed in once with the key from the environment. */
+  /** The developer's own HEVN client, with the API key from the environment. */
   get partner(): Hevn {
-    this.partnerClient ??= new Hevn({ key: DeveloperKey.fromEnv(), email: config.email, fetch: this.calls.fetch });
+    this.partnerClient ??= new Hevn({ fetch: this.calls.fetch });
     return this.partnerClient;
   }
 

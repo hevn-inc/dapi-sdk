@@ -1,10 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import { useEffect, useRef, useState } from 'react';
 import { Box, Text, useAnimation } from 'ink';
-import { Decimal, type Contact, type ContactCapabilityOption, type Rail } from '@hevn/dapi-sdk';
+import { Decimal, type Contact } from '@hevn/dapi-sdk';
 
 import { Form, Load, Select, TextInput, Then, useAction, type Choice } from '../controls.tsx';
-import { Amount, Desk, Failure, type AccountRow, type BankRoute, type Order, type Sent, type Transfer, type TransferRequest } from '../desk.ts';
+import {
+  Amount,
+  Desk,
+  Failure,
+  type AccountRow,
+  type BankRoute,
+  type Order,
+  type Rail,
+  type RouteOption,
+  type Sent,
+  type Transfer,
+  type TransferRequest,
+} from '../desk.ts';
 import { Money } from '../money.ts';
 import { useKeymap, useLock, useShell, type ScreenProps } from '../shell.ts';
 import { Card, Field, Meter, Modal, Pill, Steps, Timeline, useLook, useViewport, type Stage } from '../ui.tsx';
@@ -15,7 +27,7 @@ type PayoutRequest = Extract<TransferRequest, { kind: 'payout' }>;
 type Outcome = 'sending' | 'done' | 'unsigned' | 'unknown';
 
 interface Routed {
-  option: ContactCapabilityOption;
+  option: RouteOption;
   bank?: BankRoute;
 }
 
@@ -34,6 +46,7 @@ export class Orders {
     debit: 'An exact debit, checked against what you approved',
     intent: 'An order bound to your main account, amount as quoted',
     earlier: 'Signed in an earlier attempt of this same payment',
+    proposed: 'Not signed: filed as a transfer request for a person to approve in the HEVN app',
     none: 'Sent without a signature',
   };
 
@@ -51,12 +64,14 @@ export class Orders {
     return [...own, ...saved];
   }
 
-  static method(option: ContactCapabilityOption): string {
-    const fee = [option.feeBps ? `${option.feeBps / 100}%` : null, option.fixedFee ? `${Money.show(option.fixedFee)} fixed` : null].filter(Boolean).join(' + ');
+  static method(option: RouteOption): string {
+    const fee = [option.feeBps ? `${Number(option.feeBps) / 100}%` : null, option.fixedFee ? `${Money.show(option.fixedFee)} fixed` : null]
+      .filter(Boolean)
+      .join(' + ');
     return `fee ${fee || 'none'} · min ${Money.show(option.minAmount)}${option.maxAmount ? ` · max ${Money.show(option.maxAmount)}` : ''}`;
   }
 
-  static problem(option: ContactCapabilityOption, request: PayoutRequest): string | null {
+  static problem(option: RouteOption, request: PayoutRequest): string | null {
     if (!option.available) return option.blockers?.[0]?.message ?? 'This payment method is not available right now';
     if (Decimal.compare(request.amount, option.minAmount) < 0) return `The minimum for this method is ${Money.show(option.minAmount)}`;
     if (option.maxAmount && Decimal.compare(request.amount, option.maxAmount) > 0) return `The maximum for this method is ${Money.show(option.maxAmount)}`;
@@ -66,7 +81,7 @@ export class Orders {
     return null;
   }
 
-  static routes(request: PayoutRequest, options: ContactCapabilityOption[], banks: Rail[]): Routed[] {
+  static routes(request: PayoutRequest, options: RouteOption[], banks: Rail[]): Routed[] {
     const usable = options.filter((option) => !Orders.problem(option, request));
     if (!request.contact.bank) return usable.slice(0, 1).map((option) => ({ option }));
     if (request.source.kind !== 'main') {
@@ -96,10 +111,10 @@ export class Orders {
       if (Desk.sameToken(source, destination)) return [...rows, ['Fee', 'none'], ['Arrives', `${Money.show(amount)} ${destination.token}`]];
       return [
         ...rows,
-        ['Rate', quote.rate],
-        ['Fee', `at most ${Money.show(quote.feeAmount)} ${quote.feeCurrency}`],
+        ['Rate', String(quote.rate ?? '')],
+        ['Fee', `at most ${Money.show(quote.feeAmount)} ${quote.feeCurrency ?? ''}`],
         ['Arrives', `${quote.estimated ? '≈ ' : ''}${Money.show(quote.toAmount)} ${quote.toCurrency}`],
-        ['At least', `${Money.show(quote.minimumToAmount ?? quote.toAmount)} ${quote.toCurrency}`],
+        ['At least', `${Money.show(quote.minToAmount ?? quote.toAmount)} ${quote.toCurrency}`],
       ];
     }
     const { contact, estimate } = transfer;
@@ -252,7 +267,7 @@ function Wizard({ accounts, contacts, preset, onDone }: { accounts: AccountRow[]
         <Load
           key="method"
           load={async () => ({
-            options: (await desk.hevn.own.contacts.capabilities(step.request.contact.id, { amount: step.request.amount })).options ?? [],
+            options: (await desk.routes(step.request.contact, step.request.amount)).options,
             banks: step.request.contact.bank ? (await desk.banks(step.request.source)).filter((rail) => rail.status === 'active' && rail.id) : [],
           })}
           placeholder={<Text dimColor>Reading how this recipient can be paid</Text>}
@@ -300,7 +315,7 @@ function Routing({
   onBack,
 }: {
   request: PayoutRequest;
-  options: ContactCapabilityOption[];
+  options: RouteOption[];
   routes: Routed[];
   onReady: (routed: Routed) => void;
   onBack: () => void;
@@ -382,7 +397,7 @@ function Checkout({
   const outcome: Outcome = action.phase === 'running' ? 'sending' : result ? result.outcome : posted || resumed ? 'unknown' : 'unsigned';
   const error = result && result.outcome !== 'done' ? result.error : action.phase === 'failed' ? action.error : null;
   const tone = desk.production ? 'bad' : 'warn';
-  const question = `${desk.production ? `${look.glyph.warn} PRODUCTION, real money · sign with your developer key` : 'Sign with your developer key?'} · ${Orders.title(transfer)}`;
+  const question = `${desk.production ? `${look.glyph.warn} PRODUCTION, real money · sign with your signing key` : 'Sign with your signing key?'} · ${Orders.title(transfer)}`;
   const guarantee = Orders.guarantee(transfer);
   const needed = Orders.height([question, guarantee], rows, Math.min(92, viewport.columns - 6) - 6);
   const fits = needed <= viewport.rows - (viewport.compact ? 12 : 11);
@@ -557,11 +572,6 @@ function Receipt({ order, outcome, sent, error }: { order: Order; outcome: Outco
         <>
           {current.id ? <Field label="Payment id">{current.id}</Field> : null}
           <Field label="Signed as">{Orders.AUTHORIZATIONS[current.authorization] ?? current.authorization}</Field>
-          {current.mismatch ? (
-            <Field label="Check this" tone="warn">
-              {`Booked terms differ: ${current.mismatch}`}
-            </Field>
-          ) : null}
           {current.transactionHash ? <Field label="Transaction">{current.transactionHash}</Field> : null}
           {current.failure ? (
             <Field label="Reason" tone="bad">

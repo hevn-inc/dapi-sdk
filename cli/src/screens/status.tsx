@@ -1,7 +1,6 @@
 import { Box, Text } from 'ink';
 
 import { Load } from '../controls.tsx';
-import type { KybView } from '../desk.ts';
 import { Format } from '../money.ts';
 import { useKeymap, useShell } from '../shell.ts';
 import { Card, Field, useLook } from '../ui.tsx';
@@ -10,10 +9,9 @@ import { StatusPill } from './shared.tsx';
 export function StatusScreen() {
   const { desk, go, now } = useShell();
   const look = useLook();
-  const { own } = desk.hevn;
   useKeymap([{ key: 'escape', label: 'home', run: () => go('home') }]);
   return (
-    <Load load={async () => ({ profile: await own.profile(), kyb: await own.kyb.read<KybView>().catch(() => null) })} lines={6}>
+    <Load load={async () => ({ profile: await desk.profile(), kyb: await desk.kyb().catch(() => null) })} lines={6}>
       {({ profile, kyb }) => {
         const policy = Object.entries(profile.transferPolicy ?? {}).filter(([, value]) => typeof value === 'boolean');
         return (
@@ -25,7 +23,7 @@ export function StatusScreen() {
               <Field label="Address">{profile.baseSmartWallet ?? 'not available yet'}</Field>
               <Field label="Environment">{`${desk.production ? 'production' : 'sandbox'} · ${desk.host}`}</Field>
             </Card>
-            <Card title="Verification" aside={<StatusPill status={kyb?.status ?? profile.kybStatus} />}>
+            <Card title="Verification" aside={<StatusPill status={kyb?.status ?? profile.status} />}>
               {profile.verifiedAt ? <Field label="Verified">{Format.ago(profile.verifiedAt, now())}</Field> : null}
               {kyb?.application ? (
                 <Field label="Application">{`${Format.words(kyb.application.status)} · submitted ${Format.ago(kyb.application.submittedAt, now())}`}</Field>

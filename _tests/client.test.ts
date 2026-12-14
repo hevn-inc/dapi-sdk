@@ -1,27 +1,30 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { DeveloperKey, Hevn, HevnApiError, IntentRefused, OwnAccounts, PublicKeys, SignedPayouts, Swaps, type Fetch } from '../src/index.ts';
+import { ApiKey, Hevn, HevnApiError, IntentRefused, PublicKeys, SigningKey, type Fetch, type HevnOptions, type SigningPayload } from '../src/index.ts';
 
 import {
+  CONTACT_ID,
   DIGEST,
+  EXTERNAL_ID,
   EXTERNAL_WALLET,
   NOW,
+  QUOTE_ID,
   RECIPIENT,
-  SANDBOX,
+  REQUEST_EXPIRY,
+  SECOND_SUB_ID,
   SECOND_SUB_WALLET,
   SMART_WALLET,
+  SUB_ID,
   SUB_WALLET,
-  approval,
-  debit,
-  debitPayout,
-  intentPayout,
-  moveSwap,
-  payload,
-  signed,
+  messagePayload,
+  operation,
+  payoutQuote,
+  prepared,
   subAccount,
-  walletPayout,
-  walletTransfer,
+  submission,
+  swapQuote,
+  walletFunding,
 } from './fixtures.ts';
 
 interface Call {
@@ -31,15 +34,17 @@ interface Call {
   body: Record<string, unknown> | null;
 }
 
-type Handler = (call: Call) => { status: number; body?: unknown; headers?: Record<string, string> };
+type Answer = { status: number; body?: unknown; headers?: Record<string, string> };
+type Handler = (call: Call) => Answer;
 
 function fakeApi(handlers: Record<string, Handler | Handler[]>) {
   const calls: Call[] = [];
   const fetchImpl: Fetch = async (input, init) => {
     const url = new URL(String(input));
+    assert.ok(url.pathname.startsWith('/api/v1/'), url.pathname);
     const call: Call = {
       method: init?.method ?? 'GET',
-      path: url.pathname.replace('/dapi/v1', '') + url.search,
+      path: url.pathname.replace('/api/v1', '') + url.search,
       headers: Object.fromEntries(Object.entries((init?.headers ?? {}) as Record<string, string>)),
       body: init?.body ? JSON.parse(String(init.body)) : null,
     };
@@ -49,789 +54,433 @@ function fakeApi(handlers: Record<string, Handler | Handler[]>) {
     const next = Array.isArray(handler) ? handler.shift() : handler;
     if (!next) throw new Error(`unexpected ${route}`);
     const answer = next(call);
-    return new Response(answer.body === undefined ? '' : JSON.stringify(answer.body), { status: answer.status, headers: answer.headers });
+    return new Response(answer.body === undefined ? null : JSON.stringify(answer.body), { status: answer.status, headers: answer.headers });
   };
-  return { calls, fetchImpl };
+  return { calls, fetchImpl, routes: () => calls.map((call) => `${call.method} ${call.path}`) };
 }
 
-const EMAIL = 'dev@example.com';
+const API_KEY = 'hk_test_0123456789abcdef';
+const signingKey = SigningKey.generate();
+const ok =
+  (body: unknown): Handler =>
+  () => ({ status: 200, body });
+const fail =
+  (status: number, code: string, details: Record<string, unknown> = {}): Handler =>
+  () => ({
+    status,
+    body: { error: { code, message: code, details } },
+  });
 
-function refusedOver(code: string, field: string) {
-  return (error: IntentRefused) => error.code === code && error.details.field === field;
+function hevn(fetchImpl: Fetch, options: Partial<HevnOptions> = {}): Hevn {
+  return new Hevn({
+    apiKey: API_KEY,
+    signingKey,
+    environment: 'sandbox',
+    fetch: fetchImpl,
+    now: () => NOW,
+    sleep: async () => undefined,
+    ...options,
+  });
 }
 
-function loginHandlers(): Record<string, Handler> {
-  return {
-    'POST /auth/challenge': ({ body }) => {
-      const proof = Buffer.from(`hevn-developer-key-login:${body!.email}:${body!.nonce}:${body!.requestExpiry}`);
-      if (!PublicKeys.verifies(String(body!.publicKey), String(body!.signature), proof))
-        return { status: 401, body: { error: { code: 'invalid_credentials' } } };
-      const expiry = Number(body!.requestExpiry);
-      return {
-        status: 200,
-        body: {
-          challengeId: 'c1',
-          payload: payload({ message: `I am the owner of ${body!.email} ${body!.nonce}`, expiry, idempotencyKey: `developer-key-login:00ff:${body!.nonce}` }),
-          expiresAt: new Date(expiry).toISOString(),
-        },
-      };
+const WALLETS: Handler = ok({
+  accounts: [],
+  wallets: [
+    {
+      accountId: SMART_WALLET,
+      chainId: 'base',
+      walletType: 'base-aa-wallet',
+      balanceUsd: 10,
+      rawBalance: '10000000',
+      balanceByToken: { USDC: '10000000' },
+      custodial: false,
     },
-    'POST /auth/token': () => ({
-      status: 200,
-      body: { accessToken: 'at-1', refreshToken: 'rt-1', expiresIn: 3600, userId: 'cl_self' },
-    }),
+  ],
+  evmAddress: null,
+  privyAddress: null,
+});
+const CONFIRMED: Handler = ok({ quoteId: QUOTE_ID, status: 'confirmed', transactionId: 'tx-1', paymentChannel: 'onchain' });
+
+function signingHandlers(signing: SigningPayload | Handler[], submitted: Handler | Handler[] = ok({ status: 'submitted', userOperationHash: '0xabc' })) {
+  return {
+    'POST /signing/payload': Array.isArray(signing) ? signing : [ok(signing)],
+    'POST /signing/submit': Array.isArray(submitted) ? submitted : [submitted],
   };
 }
 
-describe('Hevn', () => {
-  const key = DeveloperKey.generate();
-
-  it('logs in by verifying the challenge before signing it', async () => {
-    const { calls, fetchImpl } = fakeApi({ ...loginHandlers(), 'GET /clients?limit=1': () => ({ status: 200, body: { items: [] } }) });
-    const hevn = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-    await hevn.clients.list({ limit: 1 });
+describe('Hevn requests', () => {
+  it('sends the API key as a bearer, acts for its own account without a header, and names another account in X-Hevn-Account', async () => {
+    const { calls, fetchImpl } = fakeApi({ 'GET /user': ok({ id: 'u1' }) });
+    await hevn(fetchImpl).own.profile();
+    await hevn(fetchImpl, { account: 'cl_7YQ2Kf3mN8' }).own.profile();
+    await hevn(fetchImpl).clients.client('cl_abc').profile();
+    await hevn(fetchImpl).account('5b1c3e0a-9d44-4c1f-8e07-2f6a1d9b7c35').profile();
+    assert.equal(calls[0]!.headers.authorization, `Bearer ${API_KEY}`);
+    assert.equal(calls[0]!.headers['x-hevn-account'], undefined);
     assert.deepEqual(
-      calls.map((call) => `${call.method} ${call.path}`),
-      ['POST /auth/challenge', 'POST /auth/token', 'GET /clients?limit=1'],
+      calls.slice(1).map((call) => call.headers['x-hevn-account']),
+      ['cl_7YQ2Kf3mN8', 'cl_abc', '5b1c3e0a-9d44-4c1f-8e07-2f6a1d9b7c35'],
     );
-    assert.equal(calls[2].headers.authorization, 'Bearer at-1');
-    assert.equal(calls[2].headers['x-hevn-account'], undefined);
+    assert.throws(() => hevn(fetchImpl).clients.client('ct_1'), TypeError);
+    assert.throws(() => hevn(fetchImpl).account('x; drop'), TypeError);
   });
 
-  it('refuses to sign a challenge for another email', async () => {
-    const { calls, fetchImpl } = fakeApi({
-      'POST /auth/challenge': ({ body }) => ({
-        status: 200,
-        body: {
-          challengeId: 'c1',
-          payload: payload({
-            message: `I am the owner of victim@example.com ${body!.nonce}`,
-            expiry: Number(body!.requestExpiry),
-            idempotencyKey: `developer-key-login:1:${body!.nonce}`,
-          }),
-          expiresAt: new Date(Number(body!.requestExpiry)).toISOString(),
-        },
-      }),
-    });
-    const hevn = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-    await assert.rejects(hevn.login(), IntentRefused);
-    assert.equal(calls.length, 1);
+  it('reads the API key and the signing key from the environment', () => {
+    process.env.HEVN_API_KEY = API_KEY;
+    process.env.HEVN_SIGNING_KEY_PEM = signingKey.toPem();
+    try {
+      assert.equal(ApiKey.fromEnv().authorization(), `Bearer ${API_KEY}`);
+      assert.equal(SigningKey.fromEnv().publicKey, signingKey.publicKey);
+      assert.ok(new Hevn({ environment: 'sandbox' }).apiKey instanceof ApiKey);
+      assert.ok(!String(ApiKey.fromEnv()).includes(API_KEY));
+    } finally {
+      delete process.env.HEVN_API_KEY;
+      delete process.env.HEVN_SIGNING_KEY_PEM;
+    }
+    assert.throws(() => new Hevn({ environment: 'sandbox' }), /HEVN_API_KEY/);
+    assert.equal(SigningKey.fromEnvIfSet(), undefined);
   });
 
-  it('links a signed-in account and leaves its payouts to the holder to sign', async () => {
-    const holderSigned = debitPayout({
-      authorization: 'client',
-      approval: null,
-      debit: null,
-    });
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'POST /clients/link': ({ body }) => ({ status: 200, body: { id: 'cl_holder', code: body!.code } }),
-      'POST /payouts': () => ({ status: 201, body: holderSigned }),
-    });
-    const hevn = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-
-    const client = await hevn.connect.link<{ id: string; code: string }>('jwt-code');
-    const payout = await hevn.connect.client(client.id).payouts.book({ contactId: 'ct_1', amount: '5.00' }, { idempotencyKey: 'pay-1' });
-
-    assert.deepEqual(client, { id: 'cl_holder', code: 'jwt-code' });
-    assert.equal(payout.authorization, 'client');
-    assert.equal(payout.status, 'awaitingSignature');
-    assert.deepEqual(
-      calls.map((call) => `${call.method} ${call.path}`),
-      ['POST /auth/challenge', 'POST /auth/token', 'POST /clients/link', 'POST /payouts'],
-    );
-    assert.equal(calls[2]!.headers['x-hevn-account'], undefined);
-    assert.equal(calls[3]!.headers['x-hevn-account'], 'cl_holder');
-    assert.deepEqual(calls[3]!.body, { contactId: 'ct_1', amount: '5.00' });
-    assert.equal(calls[3]!.headers['idempotency-key'], 'pay-1');
-  });
-
-  it('refuses a booking for a linked client that answers anything but the holder’s signature', async () => {
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'POST /payouts': [() => ({ status: 201, body: debitPayout() }), () => ({ status: 201, body: walletPayout() })],
-    });
-    const client = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW }).connect.client('cl_holder');
-
-    await assert.rejects(client.payouts.book({ contactId: 'ct_1', amount: '5.00' }, { idempotencyKey: 'pay-1' }), { code: 'authorization_kind' });
-    await assert.rejects(client.payouts.book({ contactId: 'ct_1', amount: '5.00' }, { idempotencyKey: 'pay-2' }), { code: 'authorization_kind' });
-    assert.equal(
-      calls.some((call) => call.path.endsWith('/confirm')),
-      false,
-    );
-  });
-
-  it('creates a sign-in session for the browser window', async () => {
-    const created = { url: 'https://sandbox.gethevn.com/connect?session=jwt', state: 'nonce-1', expiresAt: '2026-10-23T10:10:00Z' };
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'POST /connect/sessions': () => ({ status: 201, body: created }),
-    });
-    const hevn = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-
-    const issued = await hevn.connect.session({ action: 'sign', payoutId: 'po_1', redirectUri: 'https://partner.example/cb' });
-
-    assert.deepEqual(issued, created);
-    assert.deepEqual(calls[2].body, { action: 'sign', payoutId: 'po_1', redirectUri: 'https://partner.example/cb' });
-    assert.equal(calls[2].headers['x-hevn-account'], undefined);
-  });
-
-  it('prepares, verifies, signs and confirms a payout until it settles', async () => {
-    const prepared = debitPayout();
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'GET /client': () => ({ status: 200, body: { id: 'cl_self', status: 'ready', baseSmartWallet: SMART_WALLET } }),
-      'POST /payouts': () => ({ status: 201, body: prepared }),
-      'POST /payouts/po_1/confirm': [
-        () => ({ status: 202, body: { id: 'po_1', status: 'submitted' } }),
-        ({ body }) => {
-          const bytes = Buffer.from(prepared.approval!.payload, 'base64');
-          const ok = PublicKeys.verifies(String(body!.publicKey), String(body!.signature), bytes);
-          return ok
-            ? { status: 200, body: { id: 'po_1', status: 'settled', transactionHash: '0xfeed' } }
-            : { status: 400, body: { error: { code: 'signature_invalid' } } };
-        },
-      ],
-    });
-    const hevn = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-    const { receipt } = await hevn.own.payouts.send(
-      { contactId: 'ct_1', amount: '5.00' },
-      { debit: { token: 'USDC', amount: '5', address: RECIPIENT } },
-      { idempotencyKey: 'pay-1' },
-    );
-
-    assert.equal(receipt.status, 'settled');
-    assert.equal(receipt.transactionHash, '0xfeed');
-    const open = calls.find((call) => call.path === '/payouts')!;
-    assert.equal(open.headers['idempotency-key'], 'pay-1');
-    assert.equal(open.headers['x-hevn-account'], 'cl_self');
-    assert.deepEqual(open.body, { contactId: 'ct_1', amount: '5.00', publicKey: key.publicKey });
-  });
-
-  it('never confirms a payout whose debit pays someone else', async () => {
-    const hijacked = debitPayout({ debit: { ...debitPayout().debit!, address: '0x2222222222222222222222222222222222222222' } });
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'GET /client': () => ({ status: 200, body: { id: 'cl_self', status: 'ready', baseSmartWallet: SMART_WALLET } }),
-      'POST /payouts': () => ({ status: 201, body: hijacked }),
-    });
-    const hevn = new Hevn({ key, email: EMAIL, environment: SANDBOX, fetch: fetchImpl, now: () => NOW });
-    const sending = hevn.own.payouts.send({ contactId: 'ct_1', amount: '5' }, { debit: { token: 'USDC', amount: '5', address: RECIPIENT } });
-    await assert.rejects(sending, { code: 'debit_mismatch' });
-    assert.equal(
-      calls.some((call) => call.path.endsWith('/confirm')),
-      false,
-    );
-  });
-
-  it('re-opens with the same idempotency key when the approval expired unsigned', async () => {
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'GET /client': () => ({ status: 200, body: { id: 'cl_self', status: 'ready', baseSmartWallet: SMART_WALLET } }),
-      'POST /payouts': [
-        () => ({ status: 201, body: debitPayout() }),
-        () => ({ status: 200, body: debitPayout({ approval: approval({ expiry: NOW + 100_000 }) }) }),
-      ],
-      'POST /payouts/po_1/confirm': [
-        () => ({ status: 409, body: { error: { code: 'funding_attempt_expired' } } }),
-        () => ({ status: 409, body: { error: { code: 'already_funded', details: { transactionHash: '0xdone' } } } }),
-      ],
-    });
-    const hevn = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-    const { receipt } = await hevn.own.payouts.send({ contactId: 'ct_1', amount: '5' }, { debit: { token: 'USDC', amount: '5' } }, { idempotencyKey: 'pay-2' });
-    assert.equal(receipt.status, 'settled');
-    assert.equal(receipt.transactionHash, '0xdone');
-    const opens = calls.filter((call) => call.path === '/payouts');
-    assert.deepEqual(
-      opens.map((call) => call.headers['idempotency-key']),
-      ['pay-2', 'pay-2'],
-    );
-  });
-
-  it('registers, lists, reads and archives external accounts of an external-wallet client', async () => {
-    const account = subAccount({ accountId: 'acc_1', kind: 'external', address: EXTERNAL_WALLET, label: 'Treasury', balance: '12.5' });
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'POST /client/accounts': () => ({ status: 201, body: account }),
-      'GET /client/accounts?limit=10': () => ({ status: 200, body: { items: [account], nextCursor: 'c2' } }),
-      'GET /client/accounts/acc_1': () => ({ status: 200, body: account }),
-      'DELETE /client/accounts/acc_1': () => ({ status: 200, body: account }),
-    });
-    const client = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW }).externalWallets.client('cl_7YQ2Kf3mN8');
-
-    const created = await client.accounts.register({ chain: 'base', address: EXTERNAL_WALLET, label: 'Treasury' }, { idempotencyKey: 'acc-key-1' });
-    const page = await client.accounts.list({ limit: 10 });
-    const read = await client.accounts.get(created.accountId);
-    const archived = await client.accounts.archive(created.accountId, { idempotencyKey: 'acc-key-2' });
-
-    assert.deepEqual([created, read, archived], [account, account, account]);
-    assert.deepEqual(page, { items: [account], nextCursor: 'c2' });
-    const [create, , , remove] = calls.slice(2);
-    assert.deepEqual(create!.body, { chain: 'base', address: EXTERNAL_WALLET, label: 'Treasury' });
-    assert.equal(create!.headers['idempotency-key'], 'acc-key-1');
-    assert.equal(remove!.body, null);
-    assert.equal(remove!.headers['idempotency-key'], 'acc-key-2');
-    assert.ok(calls.slice(2).every((call) => call.headers['x-hevn-account'] === 'cl_7YQ2Kf3mN8'));
-  });
-
-  it('opens a sub account on the integrator account by label, and reads it back as a sub account', async () => {
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'POST /client/accounts': [
-        () => ({ status: 201, body: subAccount() }),
-        () => ({ status: 200, body: subAccount(), headers: { 'idempotency-replayed': 'true' } }),
-        () => ({ status: 201, body: subAccount({ accountId: 'acc_sub2', label: 'Investor 1043' }) }),
-      ],
-      'GET /client/accounts/acc_sub1': () => ({ status: 200, body: subAccount() }),
-      'GET /client/accounts/acc_1': () => ({ status: 200, body: subAccount({ accountId: 'acc_1', kind: 'external', address: EXTERNAL_WALLET }) }),
-      'DELETE /client/accounts/acc_sub1': () => ({ status: 409, body: { error: { code: 'account_archive_unsupported' } } }),
-      'GET /client/balance': () => ({
-        status: 200,
-        body: {
-          clientId: 'cl_self',
-          baseSmartWallet: SMART_WALLET,
-          accounts: [
-            { account: 'USDC', balance: '4.00', usdValue: '4.00' },
-            { account: 'USDC', balance: '25.00', usdValue: '25.00', accountId: 'acc_sub1' },
-          ],
-          totalUsd: '29.00',
-        },
-      }),
-    });
-    const { own } = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-
-    const created = await own.accounts.open({ label: 'Investor 1042' });
-    const again = await own.accounts.open({ label: 'Investor 1042' });
-    const inRd = await own.accounts.open({ label: 'Investor 1043', asset: 'RD' });
-    const sub = await own.accounts.sub(created.accountId);
-    const balance = await own.balance();
-
-    assert.deepEqual([created.kind, again.accountId, inRd.accountId], ['sub', 'acc_sub1', 'acc_sub2']);
-    assert.equal(sub.address, SUB_WALLET);
-    assert.deepEqual(
-      calls.slice(2, 5).map((call) => call.body),
-      [
-        { kind: 'sub', label: 'Investor 1042' },
-        { kind: 'sub', label: 'Investor 1042' },
-        { kind: 'sub', label: 'Investor 1043', asset: 'RD' },
-      ],
-    );
-    assert.equal(balance.accounts.find((row) => row.accountId === 'acc_sub1')!.balance, '25.00');
-    await assert.rejects(own.accounts.sub('acc_1'), { code: 'account_mismatch' });
-    await assert.rejects(own.accounts.archive('acc_sub1'), { status: 409, code: 'account_archive_unsupported' });
-    assert.ok(calls.slice(2).every((call) => call.headers['x-hevn-account'] === 'cl_self'));
-  });
-
-  it('offers no sub account on a client, and surfaces the refusal of a raw request for one', async () => {
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'POST /client/accounts': () => ({
-        status: 403,
-        body: {
-          error: { code: 'account_not_controlled', message: 'A sub account is opened on your own account only', details: { clientId: 'cl_7YQ2Kf3mN8' } },
-        },
-      }),
-    });
-    const hevn = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-    const linked = hevn.connect.client('cl_7YQ2Kf3mN8');
-    const external = hevn.externalWallets.client('cl_7YQ2Kf3mN8');
-
-    assert.equal('open' in linked.accounts, false);
-    assert.equal('open' in external.accounts, false);
-    await assert.rejects(
-      external.post('/client/accounts', { kind: 'sub', label: 'Investor 1042' }),
-      (error: unknown) =>
-        error instanceof HevnApiError && error.status === 403 && error.code === 'account_not_controlled' && error.details.clientId === 'cl_7YQ2Kf3mN8',
-    );
-    assert.equal(calls[2]!.headers['x-hevn-account'], 'cl_7YQ2Kf3mN8');
-  });
-
-  it('co-signs a payout from a sub account as a debit and never as the wallet intent or a wallet transfer', async () => {
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'GET /client/accounts/acc_sub1': () => ({ status: 200, body: subAccount() }),
-      'POST /payouts': [
-        () => ({ status: 201, body: debitPayout(signed(debit({ from: SUB_WALLET }))) }),
-        () => ({ status: 201, body: intentPayout() }),
-        () => ({ status: 201, body: walletPayout() }),
-      ],
-      'POST /payouts/po_1/confirm': () => ({ status: 200, body: { id: 'po_1', status: 'settled', transactionHash: '0xfeed' } }),
-    });
-    const { own } = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-    const input = { contactId: 'ct_1', amount: '5.00', sourceAccount: 'acc_sub1' } as const;
-    const expected = { token: 'USDC', amount: '5', address: RECIPIENT } as const;
-
-    const { receipt } = await own.payouts.send(input, { debit: expected }, { idempotencyKey: 'pay-s1' });
-    await assert.rejects(own.payouts.send(input, { debit: expected, intent: { smartWallet: SMART_WALLET }, allow: ['debit', 'intent'] }), {
-      code: 'authorization_kind',
-    });
-    await assert.rejects(own.payouts.send(input, { debit: expected }), { code: 'authorization_kind' });
-
-    assert.equal(receipt.status, 'settled');
-    const opens = calls.filter((call) => call.path === '/payouts');
-    assert.deepEqual(opens[0]!.body, { contactId: 'ct_1', amount: '5.00', sourceAccount: 'acc_sub1', publicKey: key.publicKey });
-    assert.equal(calls.filter((call) => call.path.endsWith('/confirm')).length, 1);
-    assert.equal(calls.filter((call) => call.path === '/client/accounts/acc_sub1').length, 1);
-  });
-
-  it('never signs a payout from a sub account whose operation spends another wallet', async () => {
-    const fromMain = debitPayout();
-    const mislabelled = debitPayout(signed({ ...debit(), sourceAddress: SUB_WALLET }));
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'GET /client/accounts/acc_sub1': () => ({ status: 200, body: subAccount() }),
-      'GET /client': () => ({ status: 200, body: { id: 'cl_self', status: 'ready', baseSmartWallet: SMART_WALLET } }),
-      'POST /payouts': [
-        () => ({ status: 201, body: fromMain }),
-        () => ({ status: 201, body: mislabelled }),
-        () => ({ status: 201, body: debitPayout(signed(debit({ from: SUB_WALLET }))) }),
-        () => ({ status: 201, body: debitPayout({ debit: { ...debit(), operation: undefined as never } }) }),
-      ],
-    });
-    const { own } = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-    const expected = { token: 'USDC', amount: '5', address: RECIPIENT } as const;
-    const fromSub = { contactId: 'ct_1', amount: '5.00', sourceAccount: 'acc_sub1' } as const;
-
-    await assert.rejects(own.payouts.send(fromSub, { debit: expected }), refusedOver('debit_mismatch', 'sourceAddress'));
-    await assert.rejects(own.payouts.send(fromSub, { debit: expected }), refusedOver('operation_mismatch', 'sender'));
-    await assert.rejects(own.payouts.send({ contactId: 'ct_1', amount: '5.00' }, { debit: expected }), { code: 'debit_mismatch' });
-    await assert.rejects(own.payouts.send({ contactId: 'ct_1', amount: '5.00' }, { debit: expected }), { code: 'operation_mismatch' });
-
-    assert.equal(
-      calls.some((call) => call.path.endsWith('/confirm')),
-      false,
-    );
-  });
-
-  it('moves money out of a sub account once the debit pays the wallet of the destination', async () => {
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'GET /client/accounts/acc_sub1': () => ({ status: 200, body: subAccount() }),
-      'GET /client/accounts/acc_sub2': () => ({ status: 200, body: subAccount({ accountId: 'acc_sub2', address: SECOND_SUB_WALLET }) }),
-      'GET /client': () => ({ status: 200, body: { id: 'cl_self', status: 'ready', baseSmartWallet: SMART_WALLET } }),
-      'POST /swaps': [
-        () => ({ status: 201, body: moveSwap() }),
-        () => ({ status: 201, body: moveSwap({ id: 'sw_2', destinationAccount: 'acc_sub2', ...signed(debit({ from: SUB_WALLET, to: SECOND_SUB_WALLET })) }) }),
-      ],
-      'POST /swaps/sw_1/confirm': () => ({ status: 200, body: { id: 'sw_1', status: 'settled', transactionHash: '0xfeed' } }),
-      'POST /swaps/sw_2/confirm': () => ({ status: 200, body: { id: 'sw_2', status: 'settled', transactionHash: '0xbeef' } }),
-    });
-    const { own } = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-    const expected = { token: 'USDC', amount: '5' };
-
-    const toMain = await own.swaps.send(
-      { sourceAccount: 'acc_sub1', destinationAccount: 'USDC', amount: '5.00' },
-      { debit: expected },
-      { idempotencyKey: 'mv-1' },
-    );
-    const toSub = await own.swaps.send(
-      { sourceAccount: 'acc_sub1', destinationAccount: 'acc_sub2', amount: '5.00' },
-      { debit: expected },
-      { idempotencyKey: 'mv-2' },
-    );
-
-    assert.deepEqual([toMain.receipt.status, toSub.receipt.transactionHash], ['settled', '0xbeef']);
-    assert.deepEqual(
-      calls.slice(2, 6).map((call) => `${call.method} ${call.path}`),
-      ['GET /client/accounts/acc_sub1', 'GET /client', 'POST /swaps', 'POST /swaps/sw_1/confirm'],
-    );
-    assert.deepEqual(calls[4]!.body, { sourceAccount: 'acc_sub1', destinationAccount: 'USDC', amount: '5.00', publicKey: key.publicKey });
-  });
-
-  it('reads a submitted swap at its pollUrl until it settles, reading again after a failed or early read and never confirming twice', async () => {
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'GET /client/accounts/acc_sub1': () => ({ status: 200, body: subAccount() }),
-      'GET /client': () => ({ status: 200, body: { id: 'cl_self', status: 'ready', baseSmartWallet: SMART_WALLET } }),
-      'POST /swaps': () => ({ status: 201, body: moveSwap() }),
-      'POST /swaps/sw_1/confirm': [
-        () => ({ status: 200, body: { id: 'sw_1', status: 'submitted', transactionHash: '0xfeed', pollUrl: `${SANDBOX.apiUrl}/swaps/sw_1` } }),
-      ],
-      'GET /swaps/sw_1': [
-        () => ({ status: 502, body: { error: { code: 'internal_error' } } }),
-        () => ({ status: 200, body: { id: 'sw_1', status: 'awaitingSignature' } }),
-        () => ({ status: 200, body: { id: 'sw_1', status: 'settled', transactionHash: '0xfeed' } }),
-      ],
-    });
-    const { own } = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-
-    const { receipt } = await own.swaps.send(
-      { sourceAccount: 'acc_sub1', destinationAccount: 'USDC', amount: '5.00' },
-      { debit: { token: 'USDC', amount: '5' } },
-    );
-
-    assert.deepEqual([receipt.status, receipt.transactionHash], ['settled', '0xfeed']);
-    assert.equal(calls.filter((call) => call.path.endsWith('/confirm')).length, 1);
-    assert.equal(calls.filter((call) => call.path === '/swaps/sw_1').length, 3);
-  });
-
-  it('answers a swap that is still settling at the deadline as submitted instead of failing', async () => {
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'GET /client/accounts/acc_sub1': () => ({ status: 200, body: subAccount() }),
-      'GET /client': () => ({ status: 200, body: { id: 'cl_self', status: 'ready', baseSmartWallet: SMART_WALLET } }),
-      'POST /swaps': () => ({ status: 201, body: moveSwap() }),
-      'POST /swaps/sw_1/confirm': [() => ({ status: 200, body: { id: 'sw_1', status: 'submitted', pollUrl: `${SANDBOX.apiUrl}/swaps/sw_1` } })],
-      'GET /swaps/sw_1': () => ({ status: 200, body: { id: 'sw_1', status: 'submitted' } }),
-    });
-    const { own } = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-
-    const { receipt } = await own.swaps.send(
-      { sourceAccount: 'acc_sub1', destinationAccount: 'USDC', amount: '5.00' },
-      { debit: { token: 'USDC', amount: '5' } },
-      { deadlineMs: -1 },
-    );
-
-    assert.deepEqual([receipt.id, receipt.status], ['sw_1', 'submitted']);
-    assert.equal(calls.filter((call) => call.path.endsWith('/confirm')).length, 1);
-  });
-
-  it('does not confirm a replayed swap that was already funded and carries no approval', async () => {
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'GET /client/accounts/acc_sub1': () => ({ status: 200, body: subAccount() }),
-      'GET /client': () => ({ status: 200, body: { id: 'cl_self', status: 'ready', baseSmartWallet: SMART_WALLET } }),
-      'POST /swaps': () => ({ status: 200, body: moveSwap({ status: 'submitted', authorization: undefined, approval: null, debit: null }) }),
-    });
-    const { own } = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-
-    const { prepared, receipt } = await own.swaps.send(
-      { sourceAccount: 'acc_sub1', destinationAccount: 'USDC', amount: '5.00' },
-      { debit: { token: 'USDC', amount: '5' } },
-      { idempotencyKey: 'mv-1' },
-    );
-
-    assert.deepEqual([prepared.authorization, prepared.approval, receipt.id, receipt.status], [undefined, null, 'sw_1', 'submitted']);
-    assert.equal(
-      calls.some((call) => call.path.endsWith('/confirm')),
-      false,
-    );
-  });
-
-  it('lists the virtual accounts opened on one account', async () => {
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'GET /banks?accountId=acc_sub1': () => ({ status: 200, body: { rails: [{ product: 'us', opened: true, accountId: 'acc_sub1', blockers: [] }] } }),
-      'GET /banks': () => ({ status: 200, body: { rails: [] } }),
-    });
-    const { own } = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-
-    const scoped = await own.banks.list({ accountId: 'acc_sub1' });
-    await own.banks.list();
-
-    assert.equal(scoped.rails[0]!.accountId, 'acc_sub1');
-    assert.deepEqual(
-      calls.slice(-2).map((call) => call.path),
-      ['/banks?accountId=acc_sub1', '/banks'],
-    );
-  });
-
-  it('never signs a move that pays another address, leaves another account, or is not a debit', async () => {
-    const elsewhere = { ...moveSwap().debit!, address: RECIPIENT };
-    const signedAsIntent = moveSwap({ authorization: 'intent', debit: null, intent: { digest: DIGEST, settles: 'message_signature' } });
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'GET /client/accounts/acc_sub1': () => ({ status: 200, body: subAccount() }),
-      'GET /client/accounts/acc_1': () => ({ status: 200, body: subAccount({ accountId: 'acc_1', kind: 'external', address: EXTERNAL_WALLET }) }),
-      'GET /client/accounts/acc_twin': () => ({ status: 200, body: subAccount({ accountId: 'acc_twin' }) }),
-      'GET /client': () => ({ status: 200, body: { id: 'cl_self', status: 'ready', baseSmartWallet: SMART_WALLET } }),
-      'POST /swaps': [
-        () => ({ status: 201, body: moveSwap({ debit: elsewhere }) }),
-        () => ({ status: 201, body: moveSwap({ sourceAccount: 'USDC' }) }),
-        () => ({ status: 201, body: signedAsIntent }),
-        () => ({ status: 201, body: moveSwap(signed(debit({ to: SMART_WALLET }))) }),
-      ],
-    });
-    const { own } = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-    const out = { sourceAccount: 'acc_sub1', destinationAccount: 'USDC', amount: '5.00' } as const;
-    const expected = { token: 'USDC', amount: '5' };
-
-    await assert.rejects(own.swaps.send(out, { debit: expected }), { code: 'debit_mismatch' });
-    await assert.rejects(own.swaps.send(out, { debit: expected }), { code: 'account_mismatch' });
-    await assert.rejects(own.swaps.send(out, { debit: expected, intent: { smartWallet: SMART_WALLET } }), { code: 'authorization_kind' });
-    await assert.rejects(own.swaps.send(out, { debit: { ...expected, address: RECIPIENT } }), { code: 'account_mismatch' });
-    await assert.rejects(own.swaps.send(out, { debit: expected }), refusedOver('debit_mismatch', 'sourceAddress'));
-    await assert.rejects(own.swaps.send(out, { debit: { ...expected, from: SMART_WALLET } }), { code: 'account_mismatch' });
-    await assert.rejects(own.swaps.send(out, {}), { code: 'authorization_kind' });
-    await assert.rejects(own.swaps.send({ ...out, sourceAccount: 'acc_1' }, { debit: expected }), { code: 'account_mismatch' });
-    await assert.rejects(own.swaps.send({ ...out, destinationAccount: 'acc_twin' }, { debit: expected }), { code: 'account_mismatch' });
-
-    assert.equal(calls.filter((call) => call.path === '/swaps').length, 4);
-    assert.equal(
-      calls.some((call) => call.path.endsWith('/confirm')),
-      false,
-    );
-  });
-
-  it('returns the transfer of a wallet-funded payout without signing or confirming anything', async () => {
-    const { calls, fetchImpl } = fakeApi({ ...loginHandlers(), 'POST /payouts': () => ({ status: 201, body: walletPayout() }) });
-    const client = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW }).externalWallets.client('cl_7YQ2Kf3mN8');
-
-    const { payout, transfer } = await client.payouts.book(
-      { contactId: 'ct_1', amount: '5.00', sourceAccount: 'acc_1' },
-      { transfer: { from: EXTERNAL_WALLET, amount: '5' }, quote: { fromAmount: '5' } },
-      { idempotencyKey: 'pay-w1' },
-    );
-
-    assert.equal(payout.authorization, 'wallet');
-    assert.equal(payout.status, 'awaitingSignature');
-    assert.deepEqual(transfer, walletTransfer());
-    assert.deepEqual(
-      calls.map((call) => `${call.method} ${call.path}`),
-      ['POST /auth/challenge', 'POST /auth/token', 'POST /payouts'],
-    );
-    assert.deepEqual(calls[2]!.body, { contactId: 'ct_1', amount: '5.00', sourceAccount: 'acc_1' });
-    assert.equal(calls[2]!.headers['x-hevn-account'], 'cl_7YQ2Kf3mN8');
-  });
-
-  it('refuses a wallet transfer from another address, a booking that is not wallet-funded, and a transfer nobody expected', async () => {
-    const hijacked = walletPayout({ transfer: walletTransfer({ fromAddress: '0x2222222222222222222222222222222222222222' }) });
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'POST /payouts': [() => ({ status: 201, body: hijacked }), () => ({ status: 201, body: debitPayout() }), () => ({ status: 201, body: walletPayout() })],
-    });
-    const hevn = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-    const client = hevn.externalWallets.client('cl_7YQ2Kf3mN8');
-
-    const input = { contactId: 'ct_1', amount: '5', sourceAccount: 'acc_1' } as const;
-    const expected = { transfer: { from: EXTERNAL_WALLET, amount: '5' } } as const;
-    await assert.rejects(client.payouts.book(input, expected, { idempotencyKey: 'pay-w2' }), { code: 'transfer_mismatch' });
-    await assert.rejects(client.payouts.book(input, expected, { idempotencyKey: 'pay-w3' }), { code: 'authorization_kind' });
-    await assert.rejects(hevn.own.payouts.send(input, { debit: { token: 'USDC', amount: '5', address: RECIPIENT } }), { code: 'authorization_kind' });
-    assert.equal(
-      calls.some((call) => call.path.endsWith('/confirm')),
-      false,
-    );
-  });
-
-  it('answers a replayed wallet-funded payout that already moved as it stands', async () => {
-    const funded = walletPayout({ status: 'submitted', transfer: null });
-    const { fetchImpl } = fakeApi({ ...loginHandlers(), 'POST /payouts': () => ({ status: 200, body: funded }) });
-    const hevn = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-
-    const booked = await hevn.externalWallets
-      .client('cl_7YQ2Kf3mN8')
-      .payouts.book({ contactId: 'ct_1', amount: '5', sourceAccount: 'acc_1' }, { transfer: { from: EXTERNAL_WALLET } }, { idempotencyKey: 'pay-w1' });
-    const own = await hevn.own.payouts.send({ contactId: 'ct_1', amount: '5', sourceAccount: 'acc_1' }, { transfer: { from: EXTERNAL_WALLET } });
-
-    assert.equal(booked.payout.status, 'submitted');
-    assert.equal(booked.transfer, undefined);
-    assert.deepEqual(own.receipt, { id: 'po_1', status: 'submitted' });
-    assert.equal(own.transfer, undefined);
-  });
-
-  it('never treats a payout of the integrator account as one a holder signs', async () => {
-    const holderSigned = debitPayout({ authorization: 'client', approval: null, debit: null });
-    const { calls, fetchImpl } = fakeApi({ ...loginHandlers(), 'POST /payouts': () => ({ status: 201, body: holderSigned }) });
-    const { own } = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-
-    await assert.rejects(own.payouts.send({ contactId: 'ct_1', amount: '5' }, { debit: { token: 'USDC', amount: '5', address: RECIPIENT } }), {
-      code: 'authorization_kind',
-    });
-    assert.equal(
-      calls.some((call) => call.path.endsWith('/confirm')),
-      false,
-    );
-  });
-
-  it('addresses receiving accounts by product, payins and the ledger by external account', async () => {
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'POST /banks': () => ({ status: 201, body: { product: 'us', accountId: 'acc_1', blockers: [] } }),
-      'GET /banks/us?accountId=acc_1': () => ({ status: 200, body: { product: 'us', accountId: 'acc_1', blockers: [] } }),
-      'GET /banks/us/rate': () => ({ status: 200, body: { currency: 'USD', rate: '1' } }),
-      'POST /payins': () => ({ status: 201, body: { id: 'pi_1', status: 'pending', accountId: 'acc_1' } }),
-      'GET /transactions?accountId=acc_1&limit=5': () => ({ status: 200, body: { items: [{ id: 'txn_1', accountId: 'acc_1' }] } }),
-      'GET /contacts/ct_1/capabilities?amount=5.00': () => ({ status: 200, body: { available: true } }),
-    });
-    const client = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW }).externalWallets.client('cl_7YQ2Kf3mN8');
-
-    const opened = await client.banks.open({ product: 'us', accountId: 'acc_1' }, { idempotencyKey: 'bank-1' });
-    const read = await client.banks.get('us', { accountId: 'acc_1' });
-    const rate = await client.banks.rate('us');
-    const payin = await client.payins.create({
-      amount: '5.00',
-      currency: 'USDC',
-      originChainId: 'arb',
-      destinationAccount: 'acc_1',
-      refundAddress: RECIPIENT,
-    });
-    const rows = await client.transactions.list({ accountId: 'acc_1', limit: 5 });
-    await client.contacts.capabilities('ct_1', { amount: '5.00' });
-
-    assert.equal(opened.accountId, 'acc_1');
-    assert.equal(read.accountId, 'acc_1');
-    assert.equal(rate.rate, '1');
-    assert.equal(payin.accountId, 'acc_1');
-    assert.equal(rows.items[0]!.accountId, 'acc_1');
-    assert.deepEqual(calls[2]!.body, { product: 'us', accountId: 'acc_1' });
-    assert.deepEqual(calls[5]!.body, {
-      amount: '5.00',
-      currency: 'USDC',
-      originChainId: 'arb',
-      destinationAccount: 'acc_1',
-      refundAddress: RECIPIENT,
-    });
-  });
-
-  it('creates a client and reads the catalog without acting for anyone', async () => {
-    const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'POST /clients': ({ body }) => ({ status: 202, body: { id: 'cl_new', status: 'provisioning', name: body!.name } }),
-      'GET /chains': () => ({ status: 200, body: { chains: [] } }),
-      'GET /rates?from=EUR&to=USDC': () => ({ status: 200, body: { fromCurrency: 'EUR', toCurrency: 'USDC', rate: '1.08', indicative: true } }),
-    });
-    const hevn = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-
-    const created = await hevn.externalWallets.create({ name: 'Northwind LLC', email: 'ops@northwind.example' }, { idempotencyKey: 'client-1' });
-    const { chains } = await hevn.catalog.chains();
-    const rate = await hevn.catalog.rate('EUR', 'USDC');
-
-    assert.equal(created.status, 'provisioning');
-    assert.deepEqual(chains, []);
-    assert.equal(rate.rate, '1.08');
-    assert.deepEqual(calls[2]!.body, { name: 'Northwind LLC', email: 'ops@northwind.example' });
-    assert.equal(calls[2]!.headers['idempotency-key'], 'client-1');
-    assert.equal(calls[2]!.headers['x-hevn-account'], undefined);
-  });
-
-  it('re-mints the session once on 401 and surfaces API errors with their code', async () => {
+  it('surfaces the unified error envelope with its code, details, request id and field errors', async () => {
     const { fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'POST /auth/refresh': () => ({ status: 200, body: { accessToken: 'at-2', expiresIn: 3600, userId: 'cl_self' } }),
-      'GET /contacts/ct_9': [
-        () => ({ status: 401, body: { error: { code: 'unauthenticated' } } }),
-        ({ headers }) =>
-          headers.authorization === 'Bearer at-2'
-            ? { status: 404, body: { error: { code: 'not_found', message: 'No such contact' } } }
-            : { status: 500, body: {} },
-      ],
+      'POST /user/contacts': () => ({
+        status: 422,
+        body: {
+          error: { code: 'validation_failed', message: 'The request body is invalid.', details: { fields: [{ field: 'bank.bankName', code: 'missing' }] } },
+        },
+        headers: { 'x-request-id': 'req-1' },
+      }),
     });
-    const hevn = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
+    const error = await hevn(fetchImpl)
+      .own.contacts.create({ name: 'x' })
+      .catch((caught: unknown) => caught);
+    assert.ok(error instanceof HevnApiError);
+    assert.equal(error.status, 422);
+    assert.equal(error.code, 'validation_failed');
+    assert.equal(error.requestId, 'req-1');
+    assert.deepEqual(error.fields, [{ field: 'bank.bankName', code: 'missing' }]);
+    assert.equal(error.retryable, false);
+  });
+
+  it('retries a rate limit on any call, and a provider outage only where a repeat is safe', async () => {
+    const waits: number[] = [];
+    const sleep = async (ms: number) => void waits.push(ms);
+    const { routes, fetchImpl } = fakeApi({
+      'GET /user': [fail(429, 'rate_limited'), fail(503, 'provider_unavailable'), ok({ id: 'u1' })],
+      'POST /user/contacts': [fail(503, 'provider_unavailable')],
+      'POST /partner/clients': [fail(503, 'provider_unavailable'), () => ({ status: 202, body: { id: 'cl_new', status: 'provisioning' } })],
+    });
+    const client = hevn(fetchImpl, { sleep });
+    assert.equal((await client.own.profile()).id, 'u1');
+    await assert.rejects(client.own.contacts.create({ name: 'x' }), (error: HevnApiError) => error.code === 'provider_unavailable' && error.retryable);
+    assert.equal((await client.clients.create({ name: 'N', email: 'n@x.io' }, { idempotencyKey: 'client-1' })).id, 'cl_new');
+    assert.deepEqual(routes(), ['GET /user', 'GET /user', 'GET /user', 'POST /user/contacts', 'POST /partner/clients', 'POST /partner/clients']);
+    assert.equal(waits.length, 3);
+  });
+});
+
+describe('own.payouts.send', () => {
+  it('quotes, submits, verifies the operation against the deposit address, signs it and reads the status', async () => {
+    const { calls, routes, fetchImpl } = fakeApi({
+      'POST /payouts/quote': ok(payoutQuote()),
+      'POST /payouts/quote/submit': ok(submission()),
+      'GET /user/accounts?include=wallets': WALLETS,
+      ...signingHandlers(prepared(operation())),
+      [`GET /transactions/${QUOTE_ID}/status`]: CONFIRMED,
+    });
+    const { quote, receipt } = await hevn(fetchImpl).own.payouts.send({ contactId: CONTACT_ID, amount: 5, paymentReference: 'INV-1' });
+    assert.equal(quote.quoteId, QUOTE_ID);
+    assert.equal(receipt.status, 'confirmed');
+    assert.deepEqual(routes(), [
+      'POST /payouts/quote',
+      'POST /payouts/quote/submit',
+      'GET /user/accounts?include=wallets',
+      'POST /signing/payload',
+      'POST /signing/submit',
+      `GET /transactions/${QUOTE_ID}/status`,
+    ]);
+    assert.deepEqual(calls[1]!.body, { quoteId: QUOTE_ID, paymentReference: 'INV-1' });
+    assert.deepEqual(calls[3]!.body, { intent: { kind: 'payout', quoteId: QUOTE_ID }, requestExpiry: REQUEST_EXPIRY, signingPublicKey: signingKey.publicKey });
+    const submitted = calls[4]!.body!;
+    assert.equal(submitted.approvalId, '3f1d2c9e-8b7a-4c5d-9e0f-1a2b3c4d5e6f');
+    assert.equal(submitted.signingPublicKey, signingKey.publicKey);
+    assert.ok(PublicKeys.verifies(signingKey.publicKey, String(submitted.userAuthorizationSignature), Buffer.from(prepared(operation()).payload, 'base64')));
+  });
+
+  it('never submits a signature for an operation that pays another address than the deposit address', async () => {
+    const { routes, fetchImpl } = fakeApi({
+      'POST /payouts/quote': ok(payoutQuote()),
+      'POST /payouts/quote/submit': ok(submission()),
+      'GET /user/accounts?include=wallets': WALLETS,
+      ...signingHandlers(prepared(operation({ to: EXTERNAL_WALLET }), { recipient: EXTERNAL_WALLET })),
+    });
+    await assert.rejects(hevn(fetchImpl).own.payouts.send({ contactId: CONTACT_ID, amount: 5 }), IntentRefused);
+    assert.ok(!routes().includes('POST /signing/submit'));
+  });
+
+  it('refuses a debit of more than the quote debits, unless the caller expects that amount', async () => {
+    const handlers = () => ({
+      'POST /payouts/quote': ok(payoutQuote({ fromAmount: 4 })),
+      'POST /payouts/quote/submit': ok(submission()),
+      'GET /user/accounts?include=wallets': WALLETS,
+      ...signingHandlers(prepared(operation())),
+      [`GET /transactions/${QUOTE_ID}/status`]: CONFIRMED,
+    });
     await assert.rejects(
-      hevn.own.contacts.get('ct_9'),
-      (error: unknown) => error instanceof HevnApiError && error.status === 404 && error.code === 'not_found',
+      hevn(fakeApi(handlers()).fetchImpl).own.payouts.send({ contactId: CONTACT_ID, amount: 4 }),
+      (error: IntentRefused) => error.details.field === 'amount',
+    );
+    await hevn(fakeApi(handlers()).fetchImpl).own.payouts.send({ contactId: CONTACT_ID, amount: 4 }, { debit: { amount: '5' } });
+  });
+
+  it('refuses a quote that debits another amount than the one asked, before submitting or signing it', async () => {
+    const { routes, fetchImpl } = fakeApi({
+      'POST /payouts/quote': ok(payoutQuote({ fromAmount: 500 })),
+      'POST /payouts/quote/submit': ok(submission()),
+      'GET /user/accounts?include=wallets': WALLETS,
+      ...signingHandlers(prepared(operation())),
+    });
+    await assert.rejects(
+      hevn(fetchImpl).own.payouts.send({ contactId: CONTACT_ID, amount: 5 }, { debit: { amount: '500' } }),
+      (error: IntentRefused) => error.code === 'quote_mismatch' && error.details.field === 'fromAmount',
+    );
+    assert.ok(!routes().includes('POST /payouts/quote/submit'));
+    assert.ok(!routes().includes('POST /signing/submit'));
+  });
+
+  it('prepares again when the approval is no longer usable, and reads the status when the payment was already sent', async () => {
+    const { routes, fetchImpl } = fakeApi({
+      'POST /payouts/quote': ok(payoutQuote()),
+      'POST /payouts/quote/submit': ok(submission()),
+      'GET /user/accounts?include=wallets': WALLETS,
+      ...signingHandlers([ok(prepared(operation())), ok(prepared(operation()))], [fail(409, 'approval_unavailable'), fail(409, 'payment_already_sent')]),
+      [`GET /transactions/${QUOTE_ID}/status`]: CONFIRMED,
+    });
+    const { receipt } = await hevn(fetchImpl).own.payouts.send({ contactId: CONTACT_ID, amount: 5 });
+    assert.equal(receipt.status, 'confirmed');
+    assert.equal(routes().filter((route) => route === 'POST /signing/payload').length, 2);
+  });
+
+  it('answers a payout filed for approval instead of signed, and refuses without a signing key', async () => {
+    const proposal = { id: 'p1', kind: 'transfer', status: 'pending', createdAt: '2026-12-12T10:00:00Z' };
+    const { fetchImpl } = fakeApi({
+      'POST /payouts/quote': ok(payoutQuote()),
+      'POST /payouts/quote/submit': ok(submission()),
+      'GET /user/accounts?include=wallets': WALLETS,
+      'POST /signing/payload': ok({ outcome: 'proposal', proposal, repeatIntent: false }),
+    });
+    const { receipt } = await hevn(fetchImpl).own.payouts.send({ contactId: CONTACT_ID, amount: 5 }, {}, { proposalId: 'dual-1' });
+    assert.equal(receipt.status, 'proposed');
+    assert.deepEqual(receipt.proposal, proposal);
+
+    const unsigned = fakeApi({
+      'POST /payouts/quote': ok(payoutQuote()),
+      'POST /payouts/quote/submit': ok(submission()),
+      'GET /user/accounts?include=wallets': WALLETS,
+    });
+    await assert.rejects(
+      hevn(unsigned.fetchImpl, { signingKey: undefined }).own.payouts.send({ contactId: CONTACT_ID, amount: 5 }),
+      (error: IntentRefused) => error.code === 'authorization_kind' && error.details.quoteId === QUOTE_ID,
+    );
+  });
+
+  it('pays from a sub account only with an operation its own address sends', async () => {
+    const handlers = (signing: SigningPayload) => ({
+      'POST /payouts/quote': ok(payoutQuote()),
+      'POST /payouts/quote/submit': ok(submission()),
+      [`GET /user/accounts/${SUB_ID}`]: ok(subAccount()),
+      ...signingHandlers(signing),
+      [`GET /transactions/${QUOTE_ID}/status`]: CONFIRMED,
+    });
+    await hevn(fakeApi(handlers(prepared(operation({ from: SUB_WALLET })))).fetchImpl).own.payouts.send({
+      contactId: CONTACT_ID,
+      amount: 5,
+      sourceAccount: SUB_ID,
+    });
+    await assert.rejects(
+      hevn(fakeApi(handlers(prepared(operation()))).fetchImpl).own.payouts.send({ contactId: CONTACT_ID, amount: 5, sourceAccount: SUB_ID }),
+      (error: IntentRefused) => error.details.field === 'sender',
+    );
+  });
+
+  it('signs a signed-message payout as the replay-safe wrap for the main wallet, and refuses a mode it cannot check or was not allowed', async () => {
+    const { calls, fetchImpl } = fakeApi({
+      'POST /payouts/quote': ok(payoutQuote()),
+      'POST /payouts/quote/submit': ok(submission({ mode: 'message_signature', digest: DIGEST, depositAddress: null })),
+      'GET /user/accounts?include=wallets': WALLETS,
+      ...signingHandlers(messagePayload(), ok({ status: null, userOperationHash: null, quoteExecution: { status: 'processing', executionContract: null } })),
+      [`GET /transactions/${QUOTE_ID}/status`]: CONFIRMED,
+    });
+    const { receipt } = await hevn(fetchImpl).own.payouts.send({ contactId: CONTACT_ID, amount: 5 });
+    assert.equal(receipt.execution?.status, 'processing');
+    assert.deepEqual(calls[3]!.body!.intent, { kind: 'quote_signature', quoteId: QUOTE_ID, family: 'payout' });
+
+    const debit = fakeApi({ 'POST /payouts/quote': ok(payoutQuote()), 'POST /payouts/quote/submit': ok(submission()) });
+    await assert.rejects(
+      hevn(debit.fetchImpl).own.payouts.send({ contactId: CONTACT_ID, amount: 5 }, { allow: ['intent'] }),
+      (error: IntentRefused) => error.code === 'authorization_kind',
+    );
+
+    const routed = fakeApi({ 'POST /payouts/quote': ok(payoutQuote()), 'POST /payouts/quote/submit': ok(submission({ mode: 'transaction' })) });
+    await assert.rejects(
+      hevn(routed.fetchImpl).own.payouts.send({ contactId: CONTACT_ID, amount: 5 }),
+      (error: IntentRefused) => error.code === 'unsupported_mode',
+    );
+  });
+
+  it('returns the checked transfer of a payout an external account funds, signing nothing', async () => {
+    const { routes, fetchImpl } = fakeApi({
+      'POST /payouts/quote': ok(payoutQuote({ fromAmount: 250 })),
+      'POST /payouts/quote/submit': ok({ ...submission(), executionContract: null, walletFunding: walletFunding() }),
+    });
+    const sent = await hevn(fetchImpl).own.payouts.send(
+      { contactId: CONTACT_ID, amount: 250, sourceAccount: EXTERNAL_ID },
+      { transfer: { from: EXTERNAL_WALLET, amount: '250' } },
+    );
+    assert.equal(sent.funding?.toAddress, RECIPIENT);
+    assert.equal(sent.receipt.status, 'awaiting_funds');
+    assert.deepEqual(routes(), ['POST /payouts/quote', 'POST /payouts/quote/submit']);
+  });
+});
+
+describe('own.swaps.send', () => {
+  const moveHandlers = (signing: SigningPayload) => ({
+    'POST /moves/quote': ok(swapQuote()),
+    [`GET /user/accounts/${SUB_ID}`]: [ok(subAccount()), ok(subAccount())],
+    'GET /user/accounts?include=wallets': WALLETS,
+    'POST /moves/quote/submit': ok(submission({ depositAddress: SMART_WALLET })),
+    ...signingHandlers(signing),
+    'GET /transactions/swq_1/status': ok({ quoteId: 'swq_1', status: 'confirmed' }),
+  });
+
+  it('moves money out of a sub account once the operation pays the main wallet from the sub account', async () => {
+    const { calls, fetchImpl } = fakeApi(moveHandlers(prepared(operation({ from: SUB_WALLET, to: SMART_WALLET }), { recipient: SMART_WALLET })));
+    const { receipt } = await hevn(fetchImpl).own.swaps.send({ from: SUB_ID, to: 'hevn', amount: 5 });
+    assert.equal(receipt.status, 'confirmed');
+    assert.deepEqual(calls.find((call) => call.path === '/signing/payload')!.body!.intent, { kind: 'swap', quoteId: 'swq_1' });
+  });
+
+  it('never signs a move that pays another address, leaves another wallet, converts or charges', async () => {
+    await assert.rejects(
+      hevn(fakeApi(moveHandlers(prepared(operation({ from: SUB_WALLET, to: RECIPIENT }), { recipient: SMART_WALLET }))).fetchImpl).own.swaps.send({
+        from: SUB_ID,
+        to: 'hevn',
+        amount: 5,
+      }),
+      IntentRefused,
+    );
+    await assert.rejects(
+      hevn(fakeApi(moveHandlers(prepared(operation({ from: SECOND_SUB_WALLET, to: SMART_WALLET }), { recipient: SMART_WALLET }))).fetchImpl).own.swaps.send({
+        from: SUB_ID,
+        to: 'hevn',
+        amount: 5,
+      }),
+      (error: IntentRefused) => error.details.field === 'sender',
+    );
+    const charging = fakeApi({ 'POST /moves/quote': ok(swapQuote({ feeAmount: 0.1 })) });
+    await assert.rejects(
+      hevn(charging.fetchImpl).own.swaps.send({ from: SUB_ID, to: SECOND_SUB_ID, amount: 5 }),
+      (error: IntentRefused) => error.code === 'account_mismatch',
+    );
+  });
+
+  it('books a move once and funds the same quote again after a refused operation', async () => {
+    const good = prepared(operation({ from: SUB_WALLET, to: SMART_WALLET }), { recipient: SMART_WALLET });
+    const bad = prepared(operation({ from: SUB_WALLET, to: SMART_WALLET, amountAtomic: 6_000_000n }), { recipient: SMART_WALLET });
+    const { routes, fetchImpl } = fakeApi({
+      ...moveHandlers(good),
+      [`GET /user/accounts/${SUB_ID}`]: [ok(subAccount()), ok(subAccount()), ok(subAccount()), ok(subAccount())],
+      'POST /signing/payload': [ok(bad), ok(good)],
+    });
+    const input = { from: SUB_ID, to: 'hevn' as const, amount: 5 };
+    const { swaps } = hevn(fetchImpl).own;
+    const { quote, submission } = await swaps.book(input);
+    await assert.rejects(swaps.fund(input, quote, submission, {}, { attempts: 1 }), (error: IntentRefused) => error.code === 'operation_mismatch');
+    const { receipt } = await swaps.fund(input, quote, submission, {}, { attempts: 1 });
+    assert.equal(receipt.status, 'confirmed');
+    assert.deepEqual(
+      routes().filter((route) => route.startsWith('POST /moves')),
+      ['POST /moves/quote', 'POST /moves/quote/submit'],
     );
   });
 });
 
-describe('the three entry points', () => {
-  const key = DeveloperKey.generate();
-
-  it('addresses the integrator account by the session’s own id, without the caller naming it', async () => {
+describe('connect, clients and the other handles', () => {
+  it('links a client, books its payout and opens the sign session with the bare quoteId', async () => {
     const { calls, fetchImpl } = fakeApi({
-      'POST /auth/refresh': () => ({ status: 200, body: { accessToken: 'at-2', expiresIn: 3600, userId: 'cl_self' } }),
-      'GET /client/accounts?limit=5': () => ({ status: 200, body: { items: [] } }),
-      'GET /client/balance': () => ({ status: 200, body: { clientId: 'cl_self', accounts: [], totalUsd: '0' } }),
-      'GET /clients?limit=1': () => ({ status: 200, body: { items: [] } }),
+      'POST /connect/sessions': [ok({ url: 'https://sandbox.gethevn.com/connect?session=x', state: 's', expiresAt: '2026-12-12T10:10:00Z' })],
+      'POST /partner/clients/link': ok({ id: 'cl_linked', status: 'ready' }),
+      'POST /payouts/quote': ok(payoutQuote()),
+      'POST /payouts/quote/submit': ok(submission()),
     });
-    const hevn = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW, refreshToken: 'rt-0' });
-
-    await hevn.own.accounts.list({ limit: 5 });
-    await hevn.own.balance();
-    await hevn.clients.list({ limit: 1 });
-
-    assert.equal(await hevn.own.id(), 'cl_self');
-    assert.deepEqual(
-      calls.map((call) => `${call.method} ${call.path} ${call.headers['x-hevn-account'] ?? '-'}`),
-      ['POST /auth/refresh -', 'GET /client/accounts?limit=5 cl_self', 'GET /client/balance cl_self', 'GET /clients?limit=1 -'],
-    );
+    const client = hevn(fetchImpl);
+    const linked = await client.connect.link('code-1', { idempotencyKey: 'link-1' });
+    const handle = client.connect.client(linked.id);
+    const { quote } = await handle.payouts.book({ contactId: CONTACT_ID, amount: 5 });
+    await handle.payouts.signSession(quote.quoteId, 'https://partner.example/cb');
+    assert.equal(calls[0]!.headers['idempotency-key'], 'link-1');
+    assert.equal(calls[1]!.headers['x-hevn-account'], 'cl_linked');
+    assert.equal(calls[3]!.headers['x-hevn-account'], undefined);
+    assert.deepEqual(calls[3]!.body, { action: 'sign', payoutId: QUOTE_ID, redirectUri: 'https://partner.example/cb' });
   });
 
-  it('names a client in X-Hevn-Account on its handle and refuses an id that is not a client', async () => {
+  it('walks partner clients by cursor and checks a wallet-funded payout of a client', async () => {
     const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'GET /client': () => ({ status: 200, body: { id: 'cl_a', status: 'ready' } }),
-      'GET /client/kyb': () => ({ status: 200, body: { status: 'notStarted' } }),
-      'POST /swaps/preview': () => ({ status: 200, body: { sourceAccount: 'USDC', destinationAccount: 'EURC', quote: {} } }),
+      'GET /partner/clients?limit=1': ok({ items: [{ id: 'cl_a' }], nextCursor: 'c2' }),
+      'GET /partner/clients?limit=1&cursor=c2': ok({ items: [{ id: 'cl_b' }], nextCursor: null }),
+      'POST /payouts/quote': ok(payoutQuote({ fromAmount: 250 })),
+      'POST /payouts/quote/submit': ok({ ...submission(), walletFunding: walletFunding() }),
     });
-    const hevn = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-
-    await hevn.connect.client('cl_a').profile();
-    await hevn.externalWallets.client('cl_b').kyb.read();
-    await hevn.connect.client('cl_a').swaps.preview({ sourceAccount: 'USDC', destinationAccount: 'EURC', amount: '1' });
-
-    assert.deepEqual(
-      calls.slice(2).map((call) => call.headers['x-hevn-account']),
-      ['cl_a', 'cl_b', 'cl_a'],
-    );
-    assert.throws(() => hevn.connect.client('acc_1'), TypeError);
-    assert.throws(() => hevn.externalWallets.client('northwind'), TypeError);
-    assert.equal(Hevn.accountId('acc_9f2c'), 'acc_9f2c');
-    assert.throws(() => Hevn.accountId('cl_1'), TypeError);
+    const client = hevn(fetchImpl);
+    const ids: string[] = [];
+    for await (const item of client.clients.all({ limit: 1 })) ids.push(item.id);
+    assert.deepEqual(ids, ['cl_a', 'cl_b']);
+    const { funding } = await client.clients
+      .client('cl_a')
+      .payouts.fromWallet({ contactId: CONTACT_ID, amount: 250, sourceAccount: EXTERNAL_ID }, { transfer: { from: EXTERNAL_WALLET } });
+    assert.equal(funding.amountAtomic, '250000000');
+    assert.equal(calls.at(-1)!.headers['x-hevn-account'], 'cl_a');
   });
 
-  it('sends the faucet to a sub account, a bank deposit to a virtual account, and moves a payout as the bank would', async () => {
+  it('sends every sandbox deposit with an Idempotency-Key, and routes the shared members to /api/v1', async () => {
     const { calls, fetchImpl } = fakeApi({
-      ...loginHandlers(),
-      'POST /sandbox/deposits': [
-        () => ({ status: 202, body: { depositId: 'sbx_cd_1', status: 'submitted', accountId: 'acc_sub1' } }),
-        () => ({ status: 200, body: { depositId: 'sbx_pi_1', status: 'settled', accountId: 'acc_1' } }),
-      ],
-      'POST /sandbox/payouts/po_1/status': () => ({ status: 200, body: { payoutId: 'po_1', status: 'settled', accountId: 'acc_1' } }),
+      'POST /sandbox/deposits': ok({ id: 'd1', status: 'completed' }),
+      'POST /sandbox/crypto/deposits': ok({ id: 'd2', status: 'completed' }),
+      'GET /user/accounts': ok({ accounts: [subAccount()], wallets: null }),
+      'GET /banks': ok({ banks: [], allOptions: [], closedBanks: [] }),
+      'GET /transactions?limit=50&offset=0&accountId=5b1c3e0a-9d44-4c1f-8e07-2f6a1d9b7c35': ok({ transactions: [], summary: null }),
+      'POST /transfer_requests': () => ({ status: 202, body: { id: 'tr1', status: 'requested' } }),
+      'GET /public/chains': ok({ tokens: [], chains: [] }),
+      'POST /escrow': () => ({ status: 201, body: { id: 'esc_1', status: 'draft' } }),
     });
-    const hevn = new Hevn({ key, email: EMAIL, environment: 'sandbox', fetch: fetchImpl, now: () => NOW });
-    const client = hevn.externalWallets.client('cl_7YQ2Kf3mN8');
-
-    const faucet = await hevn.own.sandbox.deposit({ amount: '0.50', accountId: 'acc_sub1' }, { idempotencyKey: 'faucet-1' });
-    const wire = await client.sandbox.deposit({ amount: '1.00', bankId: 'bnk_1', remitter: 'Payer Inc' }, { idempotencyKey: 'wire-1' });
-    const moved = await client.sandbox.payoutStatus('po_1', { status: 'settled' });
-
-    assert.deepEqual([faucet.status, faucet.accountId, wire.accountId, moved.status], ['submitted', 'acc_sub1', 'acc_1', 'settled']);
-    assert.deepEqual(calls[2]!.body, { amount: '0.50', accountId: 'acc_sub1' });
-    assert.deepEqual([calls[2]!.headers['x-hevn-account'], calls[2]!.headers['idempotency-key']], ['cl_self', 'faucet-1']);
-    assert.deepEqual(calls[3]!.body, { amount: '1.00', bankId: 'bnk_1', remitter: 'Payer Inc' });
-    assert.equal(calls[3]!.headers['x-hevn-account'], 'cl_7YQ2Kf3mN8');
-    assert.deepEqual(calls[4]!.body, { status: 'settled' });
+    const client = hevn(fetchImpl);
+    await client.own.sandbox.deposit({ amount: '1', bankId: 'b1' });
+    await client.own.sandbox.faucet({ amount: '1', accountId: SUB_ID }, { idempotencyKey: 'faucet-1' });
+    assert.equal((await client.own.accounts.list())[0]!.id, SUB_ID);
+    await client.own.banks.list();
+    await client.own.transactions.list({ limit: 50, offset: 0, accountId: SUB_ID });
+    await client.own.approvals.request({ quoteId: QUOTE_ID }, { idempotencyKey: 'tr-1' });
+    await client.catalog.chains();
+    await client.own.escrow.create({ receiver: 'cl_r', operator: 'cl_o', maxAmount: '1000000' });
+    assert.deepEqual(calls[7]!.body, { receiver: 'cl_r', operator: 'cl_o', maxAmount: '1000000' });
+    assert.match(calls[0]!.headers['idempotency-key']!, /^[0-9a-f-]{36}$/);
+    assert.equal(calls[1]!.headers['idempotency-key'], 'faucet-1');
+    assert.equal(calls[5]!.headers['idempotency-key'], 'tr-1');
   });
 
-  it('refuses at compile time what the API refuses for a client', () => {
-    const misuse = (hevn: Hevn) => {
-      const linked = hevn.connect.client('cl_1');
-      const external = hevn.externalWallets.client('cl_1');
-      const debit = { token: 'USDC', amount: '1' };
-
-      // @ts-expect-error a sub account is opened on the integrator account only: 403 account_not_controlled
-      void linked.accounts.open({ label: 'customer-1' });
-      // @ts-expect-error the same for a client created through the API
-      void external.accounts.open({ label: 'customer-1' });
-      // @ts-expect-error the developer key never co-signs a payout of a client: 403 account_not_controlled
-      void linked.payouts.send({ contactId: 'ct_1', amount: '1' }, { debit });
-      // @ts-expect-error nor confirms one
-      void linked.payouts.confirm('po_1', 'signature');
-      // @ts-expect-error a wallet-funded payout has no confirm: 400 invalid_request
-      void external.payouts.confirm('po_1', 'signature');
-      // @ts-expect-error a client's swap is priced, never booked: 403 account_not_controlled
-      void linked.swaps.send({ sourceAccount: 'USDC', destinationAccount: 'EURC', amount: '1' }, { debit });
-      // @ts-expect-error a client without a HEVN wallet has no swaps at all
-      void external.swaps;
-      // @ts-expect-error the holder signs for the main wallet: an account key, not an acc_ id
-      void linked.payouts.book({ contactId: 'ct_1', amount: '1', sourceAccount: 'acc_1' }, { idempotencyKey: 'k' });
-      // @ts-expect-error a wallet-funded payout names the external account that pays
-      void external.payouts.book({ contactId: 'ct_1', amount: '1' }, { transfer: { from: EXTERNAL_WALLET } }, { idempotencyKey: 'k' });
-      // @ts-expect-error and the transfer it expects
-      void external.payouts.book({ contactId: 'ct_1', amount: '1', sourceAccount: 'acc_1' }, {}, { idempotencyKey: 'k' });
-      // @ts-expect-error a bank deposit lands on the account of its bankId: accountId with it is 422
-      void hevn.own.sandbox.deposit({ amount: '1', bankId: 'bnk_1', accountId: 'acc_1' });
-      // @ts-expect-error a sign session names its payout
-      void hevn.connect.session({ action: 'sign', redirectUri: 'https://partner.example/cb' });
-      // @ts-expect-error and a link session names none
-      void hevn.connect.session({ action: 'link', payoutId: 'po_1', redirectUri: 'https://partner.example/cb' });
-
-      // @ts-expect-error the co-signing classes are built on the integrator account only
-      void new Swaps(linked);
-      // @ts-expect-error
-      void new SignedPayouts(external);
-      // @ts-expect-error
-      void new OwnAccounts(linked);
-
-      void hevn.own.accounts.open({ label: 'customer-1', asset: 'RD' });
-      void hevn.own.accounts.register({ chain: 'base', address: EXTERNAL_WALLET });
-      void hevn.own.payouts.send({ contactId: 'ct_1', amount: '1', sourceAccount: 'acc_1' }, { debit });
-      void hevn.own.swaps.send({ sourceAccount: 'acc_1', destinationAccount: 'USDC', amount: '1' }, { debit });
-      void external.accounts.register({ chain: 'sol', address: '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin' });
-    };
-    assert.equal(misuse.length, 1);
+  it('refuses at compile time what only your own account can sign', () => {
+    const { fetchImpl } = fakeApi({});
+    const client = hevn(fetchImpl);
+    const linked = client.connect.client('cl_1');
+    const created = client.clients.client('cl_2');
+    // @ts-expect-error a linked client's holder signs; there is no send
+    void linked.payouts.send;
+    // @ts-expect-error a client has no sub accounts
+    void created.accounts.open;
+    // @ts-expect-error only your own account swaps
+    void created.swaps;
+    // @ts-expect-error a client handle has no signing loop
+    void linked.signing;
+    assert.equal(typeof client.own.payouts.send, 'function');
   });
 });

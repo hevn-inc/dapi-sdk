@@ -54,7 +54,7 @@ export class PublicKeys {
 
   static requireP256(key: KeyObject): void {
     if (key.asymmetricKeyType !== 'ec' || key.asymmetricKeyDetails?.namedCurve !== PublicKeys.CURVE) {
-      throw new KeyFormatError('The developer key must be an EC key on P-256 (secp256r1 / prime256v1)');
+      throw new KeyFormatError('The signing key must be an EC key on P-256 (secp256r1 / prime256v1)');
     }
   }
 }
@@ -93,41 +93,84 @@ export class Signatures {
   }
 }
 
-export class DeveloperKey {
+export class ApiKey {
+  static readonly ENV = 'HEVN_API_KEY';
+  static readonly MAX_LENGTH = 4096;
+
+  readonly #token: string;
+
+  constructor(token: string) {
+    const trimmed = token.trim();
+    if (!trimmed || trimmed.length > ApiKey.MAX_LENGTH || /\s/.test(trimmed)) {
+      throw new KeyFormatError('An API key is one token without spaces, as the HEVN app showed it');
+    }
+    this.#token = trimmed;
+  }
+
+  static from(key: ApiKey | string): ApiKey {
+    return key instanceof ApiKey ? key : new ApiKey(key);
+  }
+
+  static fromEnv(): ApiKey {
+    const value = process.env[ApiKey.ENV];
+    if (!value) throw new KeyFormatError(`${ApiKey.ENV} must hold the API key from Settings → Agent Controls → API keys`);
+    return new ApiKey(value);
+  }
+
+  authorization(): string {
+    return `Bearer ${this.#token}`;
+  }
+
+  toString(): string {
+    return `ApiKey(…${this.#token.slice(-4)})`;
+  }
+
+  toJSON(): string {
+    return this.toString();
+  }
+}
+
+export class SigningKey {
+  static readonly ENV = 'HEVN_SIGNING_KEY_PEM';
+
   readonly publicKey: string;
   readonly fingerprint: string;
   readonly #key: KeyObject;
 
   constructor(key: KeyObject) {
-    if (key.type !== 'private') throw new KeyFormatError('A developer key must be the private half');
+    if (key.type !== 'private') throw new KeyFormatError('A signing key must be the private half');
     PublicKeys.requireP256(key);
     this.#key = key;
     this.publicKey = PublicKeys.encode(key);
     this.fingerprint = PublicKeys.fingerprint(this.publicKey);
   }
 
-  static fromPem(pem: string | Buffer): DeveloperKey {
+  static fromPem(pem: string | Buffer): SigningKey {
     let key: KeyObject;
     try {
       key = createPrivateKey(pem);
     } catch {
-      throw new KeyFormatError('The developer key is not a readable PEM private key');
+      throw new KeyFormatError('The signing key is not a readable PEM private key');
     }
-    return new DeveloperKey(key);
+    return new SigningKey(key);
   }
 
-  static fromFile(path: string): DeveloperKey {
-    return DeveloperKey.fromPem(readFileSync(path));
+  static fromFile(path: string): SigningKey {
+    return SigningKey.fromPem(readFileSync(path));
   }
 
-  static fromEnv(): DeveloperKey {
-    const value = process.env.HEVN_KEY_PEM;
-    if (!value) throw new KeyFormatError('HEVN_KEY_PEM must hold the developer key PEM or point to its file');
-    return value.trimStart().startsWith('-----BEGIN') ? DeveloperKey.fromPem(value) : DeveloperKey.fromFile(value);
+  static fromEnv(): SigningKey {
+    const value = process.env[SigningKey.ENV];
+    if (!value) throw new KeyFormatError(`${SigningKey.ENV} must hold the signing key PEM or point to its file`);
+    return value.trimStart().startsWith('-----BEGIN') ? SigningKey.fromPem(value) : SigningKey.fromFile(value);
   }
 
-  static generate(): DeveloperKey {
-    return new DeveloperKey(generateKeyPairSync('ec', { namedCurve: PublicKeys.CURVE }).privateKey);
+  static fromEnvIfSet(): SigningKey | undefined {
+    return process.env[SigningKey.ENV] ? SigningKey.fromEnv() : undefined;
+  }
+
+  static generate(): SigningKey {
+    return new SigningKey(generateKeyPairSync('ec', { namedCurve: PublicKeys.CURVE }).privateKey);
   }
 
   signBytes(message: Uint8Array): string {

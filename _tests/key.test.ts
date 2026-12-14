@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { describe, it } from 'node:test';
 
-import { DeveloperKey, KeyFormatError, PublicKeys, Signatures } from '../src/index.ts';
+import { SigningKey, KeyFormatError, PublicKeys, Signatures } from '../src/index.ts';
 
-describe('DeveloperKey', () => {
-  const key = DeveloperKey.generate();
+describe('SigningKey', () => {
+  const key = SigningKey.generate();
 
   it('exposes the public half as base64 DER SPKI with a sha256 fingerprint', () => {
     assert.match(key.publicKey, /^MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE[A-Za-z0-9+/]+=*$/);
@@ -29,16 +29,16 @@ describe('DeveloperKey', () => {
   });
 
   it('round-trips through PEM', () => {
-    const again = DeveloperKey.fromPem(key.toPem());
+    const again = SigningKey.fromPem(key.toPem());
     assert.equal(again.publicKey, key.publicKey);
     assert.equal(again.matches(key.publicKey), true);
-    assert.equal(DeveloperKey.generate().matches(key.publicKey), false);
+    assert.equal(SigningKey.generate().matches(key.publicKey), false);
   });
 
   it('refuses keys that are not P-256', () => {
-    assert.throws(() => new DeveloperKey(generateKeyPairSync('ec', { namedCurve: 'secp256k1' }).privateKey), KeyFormatError);
-    assert.throws(() => new DeveloperKey(generateKeyPairSync('ed25519').privateKey), KeyFormatError);
-    assert.throws(() => DeveloperKey.fromPem('not a key'), KeyFormatError);
+    assert.throws(() => new SigningKey(generateKeyPairSync('ec', { namedCurve: 'secp256k1' }).privateKey), KeyFormatError);
+    assert.throws(() => new SigningKey(generateKeyPairSync('ed25519').privateKey), KeyFormatError);
+    assert.throws(() => SigningKey.fromPem('not a key'), KeyFormatError);
   });
 
   it('refuses PEM armour, base64url and garbage as a public key', () => {
@@ -50,7 +50,7 @@ describe('DeveloperKey', () => {
 });
 
 describe('Signatures', () => {
-  const key = DeveloperKey.generate();
+  const key = SigningKey.generate();
   const message = Buffer.from('payload');
 
   it('rejects raw r‖s and wrapped signatures', () => {
