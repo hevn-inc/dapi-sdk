@@ -318,13 +318,29 @@ describe('signing through the real SDK', () => {
     stage.close();
   });
 
+  it('offers the main account only the bank accounts of the balance that pays', async () => {
+    const stage = await Stage.open({ start: { section: 'send', intent: 'EURC' } });
+    await stage.press(down, down, enter);
+    await stage.type('40');
+    await stage.press(enter, enter, enter);
+    await stage.wait(200);
+    assert.match(stage.frame(), /THE MAIN EURC ACCOUNT HAS NO BANK ACCOUNT FOR THIS PAYMENT/);
+    assert.match(stage.frame(), /Main account · EURC has none that can pay Ardenne/);
+    assert.equal(stage.backend.sent('/payouts/quote').length + stage.backend.sent('/payouts/quote/dry_run').length, 0);
+    stage.close();
+  });
+
   it('is backed by an API that enforces the bank rule for account sources', async () => {
     const { own } = DemoBackend.desk({ now: () => Stage.NOW }).desk.hevn;
-    const book = (sourceAccount: 'USDC' | `acc_${string}`, bankAccountId: string | undefined) =>
+    const book = (sourceAccount: 'USDC' | 'EURC' | `acc_${string}`, bankAccountId: string | undefined) =>
       own.payouts.quote({ contactId: 'ct_ardenne', amount: 10, sourceAccount, bankAccountId });
     await assert.rejects(book('acc_inv1042', undefined), { status: 422, code: 'payout_bank_required' });
     await assert.rejects(book('acc_inv1042', 'bnk_eu'), { status: 409, code: 'payout_bank_mismatch' });
     await assert.rejects(book('USDC', 'bnk_usacc_inv1042'), { status: 409, code: 'payout_bank_mismatch' });
+    await assert.rejects(book('EURC', 'bnk_eu'), {
+      code: 'payout_bank_mismatch',
+      details: { sourceAccount: 'EURC', ownerAccount: 'USDC', ownerAccountId: null, bankAccountId: 'bnk_eu' },
+    });
     assert.match((await book('acc_inv1042', 'bnk_usacc_inv1042')).quoteId, /^po_demo/);
     await assert.rejects(book('USDC', undefined), { status: 422, code: 'payout_bank_required' });
     await assert.rejects(book('USDC', 'bnk_nope'), { status: 400, code: 'invalid_request' });
@@ -333,7 +349,7 @@ describe('signing through the real SDK', () => {
       Failure.line(new HevnApiError(422, DemoBackend.refusal('payout_bank_required', 'x'))),
       /^A payout to a bank recipient must name the bank account it goes through \(payout_bank_required, HTTP 422\)$/,
     );
-    assert.match(Failure.line(new HevnApiError(409, DemoBackend.refusal('payout_bank_mismatch', 'x'))), /opened on another of your accounts/);
+    assert.match(Failure.line(new HevnApiError(409, DemoBackend.refusal('payout_bank_mismatch', 'x'))), /belongs to another of your accounts/);
     const faucet = new HevnApiError(409, {
       error: { code: 'sandbox_faucet_balance_too_high', message: 'x', details: { balance: '3', threshold: '1', token: 'USDC' } },
     });
@@ -504,7 +520,7 @@ describe('bank accounts', () => {
     await stage.type('4200.5');
     await stage.press(enter, enter, enter);
     await stage.wait(200);
-    assert.match(stage.frame(), /THE MAIN ACCOUNT HAS NO BANK ACCOUNT FOR THIS PAYMENT/);
+    assert.match(stage.frame(), /THE MAIN USDC ACCOUNT HAS NO BANK ACCOUNT FOR THIS PAYMENT/);
     await stage.press(enter);
     assert.equal(stage.backend.sent('/payouts/quote').length + stage.backend.sent('/payouts/quote/dry_run').length, 0);
     stage.close();

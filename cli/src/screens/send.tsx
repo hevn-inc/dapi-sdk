@@ -89,7 +89,8 @@ export class Orders {
     }
     return usable.flatMap((option) => {
       const rail = banks.find((mine) => mine.id === option.bankId);
-      return option.bankId
+      const owned = !option.sourceAccounts || option.sourceAccounts.some((account) => account === request.source.token);
+      return option.bankId && owned
         ? [{ option, bank: { bankId: option.bankId, label: rail ? Desk.bankLabel(rail) : `${option.method} · ${option.currency} · ${option.bankId}` } }]
         : [];
     });
@@ -335,8 +336,8 @@ function Routing({
   if (routes.length === 1) return <Then value={routes[0]} run={onReady} />;
   if (stranded) {
     return (
-      <Card title={`${source.kind === 'main' ? 'The main account' : 'This sub account'} has no bank account for this payment`} tone="warn">
-        <Text>{`A payout to a bank recipient goes through an active bank account opened on the account that pays, and ${source.label} has none that can pay ${contact.name}.`}</Text>
+      <Card title={`${source.kind === 'main' ? `The main ${source.token} account` : 'This sub account'} has no bank account for this payment`} tone="warn">
+        <Text>{`A payout to a bank recipient goes through an active bank account of the account that pays, and ${Describe.account(source)} has none that can pay ${contact.name}.`}</Text>
         <Text dimColor>Press d to request bank details for it in Deposit, or go back and pay from another account.</Text>
       </Card>
     );

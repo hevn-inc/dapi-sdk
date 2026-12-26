@@ -275,8 +275,15 @@ export class DemoBackend {
     const [, { banks }] = this.banks() as [number, { banks: ReturnType<DemoBackend['bank']>[] }];
     const bank = banks.find((row) => row.id === bankId);
     if (!bank || bank.status !== 'active') return [400, DemoBackend.refusal('invalid_request', 'The bank account is unknown or not active')];
-    if ((bank.accountId ?? null) !== (this.subs.some((account) => account.id === source) ? source : null))
-      return [409, DemoBackend.refusal('payout_bank_mismatch', 'The bank account was opened on another account')];
+    if ((bank.accountId ?? bank.railCurrency) !== source) {
+      const details = {
+        sourceAccount: source,
+        ownerAccount: bank.accountId ? null : bank.railCurrency,
+        ownerAccountId: bank.accountId,
+        bankAccountId: bank.id,
+      };
+      return [409, DemoBackend.refusal('payout_bank_mismatch', 'The bank account belongs to another account', details)];
+    }
     return null;
   }
 
@@ -627,6 +634,7 @@ export class DemoBackend {
                 method: bank.method,
                 rail: bank.method,
                 currency: bank.currency,
+                sourceAccounts: ['USDC'],
                 available: true,
                 minAmount: 5,
                 maxAmount: 250000,

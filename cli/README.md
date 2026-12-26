@@ -112,9 +112,10 @@ you typed and what the prompt showed:
 - A bank payout that cannot be priced beforehand is not offered for signing.
 - A payout to a bank recipient always goes through a bank account of the account that pays, and the app sends
   its `bnk_` id. From a sub account it is a bank account opened on that sub account; from the main account it is
-  the one the recipient's payment options name. With one it is used, with several you pick, and it is shown in
-  the review and in the prompt as "Paid through". With none, the wizard stops before the review and offers to
-  request bank details for that account in Deposit. On-chain payouts and moves need no bank account.
+  the one the recipient's payment options name for the balance that pays (`sourceAccounts`). With one it is used,
+  with several you pick, and it is shown in the review and in the prompt as "Paid through". With none, the wizard
+  stops before the review and offers to request bank details for that account in Deposit. On-chain payouts and
+  moves need no bank account. A bank account with its own USD or EUR balance is listed under the main USDC account.
 - A quote whose booked terms differ from what you approved (amount, currency, fee ceiling, minimum received)
   is refused before anything is signed.
 - When your account needs a second approver, HEVN files the payment as a transfer request instead of asking
