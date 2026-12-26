@@ -418,6 +418,7 @@ export interface ContactList {
 
 export interface CapabilityOption {
   bankAccountId?: string | null;
+  sourceAccounts?: WalletToken[];
   available: boolean;
   minAmount?: number | null;
   fixedFee?: number | null;
