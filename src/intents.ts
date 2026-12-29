@@ -179,6 +179,14 @@ export interface Quote {
   [field: string]: unknown;
 }
 
+export interface PayoutFeeLine {
+  kind: 'fx' | 'off_ramp' | 'bank_transfer' | 'hevn';
+  amount: string;
+  feeBps?: number | null;
+  bankName?: string | null;
+  estimated?: boolean;
+}
+
 export interface PayoutQuote extends Quote {
   paymentChannel: string;
   contactId: string | null;
@@ -187,6 +195,8 @@ export interface PayoutQuote extends Quote {
   recipientAddress: string | null;
   paymentReference: string | null;
   estimated?: boolean;
+  fees?: PayoutFeeLine[];
+  giftCredit?: string | null;
 }
 
 export interface SwapQuote extends Quote {

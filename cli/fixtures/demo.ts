@@ -366,6 +366,7 @@ export class DemoBackend {
         rate: 1,
         expiresAt: new Date(this.now() + 120_000).toISOString(),
         estimated: false,
+        fees: contact?.bank ? [{ kind: 'hevn', amount: '1.5', feeBps: null, estimated: false }] : [],
         depositAddress: null,
         depositToken: token,
         recipientAddress: contact?.crypto?.address ?? null,

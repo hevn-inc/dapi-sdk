@@ -101,21 +101,30 @@ export class Orders {
     return quote.toCurrency === source.token && Decimal.equal(quote.minToAmount ?? quote.toAmount, amount);
   }
 
+  static converts({ quote, source }: PayoutTransfer): boolean {
+    return ![quote.fromCurrency, source.token, source.token === 'EURC' ? 'EUR' : 'USD'].includes(quote.toCurrency);
+  }
+
   static fee(transfer: PayoutTransfer): string {
-    const { feeAmount, feeCurrency } = transfer.quote;
+    const { feeAmount, feeCurrency, fees, giftCredit, minToAmount, toAmount, paymentChannel } = transfer.quote;
     if (feeAmount == null) return 'not stated by HEVN';
-    if (Number(feeAmount) !== 0) return `at most ${Money.show(feeAmount)} ${feeCurrency ?? ''}`;
-    return Orders.unchanged(transfer) ? 'none' : 'included in the amount received';
+    const charged = `${Money.show(feeAmount)} ${feeCurrency ?? ''}`;
+    const conversion = fees?.find((line) => line.kind === 'fx');
+    const listed = (fees ?? []).reduce((total, line) => total + Number(line.amount), 0);
+    const inRate = Number((listed - Number(giftCredit ?? 0) - Number(feeAmount)).toFixed(6));
+    if (conversion && inRate > 0)
+      return `${charged} + ${conversion.estimated ? 'about ' : ''}${Money.show(inRate)} ${feeCurrency ?? ''} for the conversion, inside the rate`;
+    if (!conversion && paymentChannel === 'iban' && Orders.converts(transfer)) return `${charged}, any conversion fee is inside the rate`;
+    if (Number(feeAmount) !== 0) return charged;
+    return Decimal.equal(minToAmount ?? toAmount, transfer.amount) ? 'none' : 'included in the amount received';
   }
 
   static received(transfer: PayoutTransfer): string {
-    const { quote, source, amount } = transfer;
-    const { fromCurrency, toCurrency, estimated } = quote;
-    if (Orders.unchanged(transfer)) return `${Money.show(amount)} ${toCurrency}`;
-    const converts = toCurrency !== fromCurrency && toCurrency !== (source.token === 'EURC' ? 'EUR' : 'USD');
-    if (quote.paymentChannel === 'iban' && (estimated ?? converts))
-      return `about ${Money.show(quote.toAmount)} ${toCurrency}, the bank may set the final amount`;
-    return `at least ${Money.show(quote.minToAmount ?? quote.toAmount)} ${toCurrency}`;
+    const { quote, amount } = transfer;
+    if (Orders.unchanged(transfer)) return `${Money.show(amount)} ${quote.toCurrency}`;
+    if (quote.paymentChannel === 'iban' && quote.estimated !== false)
+      return `about ${Money.show(quote.toAmount)} ${quote.toCurrency}, the bank may set the final amount`;
+    return `at least ${Money.show(quote.minToAmount ?? quote.toAmount)} ${quote.toCurrency}`;
   }
 
   static expired(transfer: Transfer, error: unknown): boolean {

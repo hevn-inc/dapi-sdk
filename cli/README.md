@@ -120,6 +120,7 @@ you typed and what the prompt showed:
 - A payout quote for another amount or currency than you asked for is refused before anything is submitted or
   signed. Its fee and the amount received are HEVN's price: you confirm them on the review, and nothing compares
   them with a second price. When the bank may still change the amount received, the review says "about".
+  A currency conversion fee is inside the rate: the review names it next to the fee when HEVN states it.
 - When your account needs a second approver, HEVN files the payment as a transfer request instead of asking
   for a signature. The receipt says "not signed: filed as a transfer request", and a person approves it in the
   HEVN app.

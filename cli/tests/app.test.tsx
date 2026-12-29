@@ -187,7 +187,7 @@ describe('signing through the real SDK', () => {
     const prompt = stage.frame();
     assert.match(prompt, /IBAN\s+FR7630006000011234567890189/);
     assert.match(prompt, /Recipient id\s+ct_ardenne/);
-    assert.match(prompt, /Fee\s+at most 1\.50/);
+    assert.match(prompt, /Fee\s+1\.50 USDC, any conversion fee is inside the rate/);
     assert.match(prompt, /Recipient gets\s+at least 4,199\.00 EUR/);
     assert.match(prompt, /order bound to your main account/);
     assert.doesNotMatch(prompt, /debits exactly/);
@@ -401,19 +401,30 @@ describe('signing through the real SDK', () => {
     const [option] = (await desk.routes(contact, '40')).options;
     const priced = await desk.price({ kind: 'payout', source, contact, amount: '40', option, bank: { bankId: 'bnk_eu', label: 'EU' } });
     assert.ok(priced.kind === 'payout');
-    const received = (change: Partial<PayoutQuote>, token = 'USDC') =>
-      Orders.received({ ...priced, source: { ...source, token }, quote: { ...priced.quote, ...change } });
+    const received = (change: Partial<PayoutQuote>) => Orders.received({ ...priced, quote: { ...priced.quote, ...change } });
     assert.equal(received({ estimated: true }), 'about 38.50 EUR, the bank may set the final amount');
     assert.equal(received({ estimated: false }), 'at least 38.50 EUR');
     assert.equal(received({ estimated: undefined }), 'about 38.50 EUR, the bank may set the final amount');
-    assert.equal(received({ estimated: undefined }, 'EURC'), 'at least 38.50 EUR');
-    assert.equal(received({ estimated: undefined, toCurrency: 'USD' }, 'RD'), 'at least 38.50 USD');
     assert.equal(received({ paymentChannel: 'onchain', toCurrency: 'USDC', toAmount: 40 }), '40.00 USDC');
-    assert.equal(received({ estimated: undefined, fromCurrency: 'EUR' }), 'at least 38.50 EUR');
     const fee = (change: Partial<PayoutQuote>) => Orders.fee({ ...priced, quote: { ...priced.quote, ...change } });
     assert.equal(fee({ feeAmount: 0, toCurrency: 'USDC', toAmount: 40 }), 'none');
-    assert.equal(fee({ feeAmount: 0, toCurrency: 'USDT', toAmount: 39.7 }), 'included in the amount received');
-    assert.match(fee({ feeAmount: 5e-7 }), /^at most /);
+    assert.equal(fee({ feeAmount: 0, toCurrency: 'USD', toAmount: 40, minToAmount: 40 }), 'none');
+    assert.equal(fee({ feeAmount: 0, toCurrency: 'USD', toAmount: 39, minToAmount: 39 }), 'included in the amount received');
+    assert.equal(fee({ paymentChannel: 'onchain', feeAmount: 0, toCurrency: 'USDT', toAmount: 39.7 }), 'included in the amount received');
+    assert.doesNotMatch(fee({ feeAmount: 5e-7, toCurrency: 'USD' }), /none/);
+    assert.equal(fee({ feeAmount: 2, toCurrency: 'USD' }), '2.00 USDC');
+    const conversion = { kind: 'fx' as const, amount: '4.99', feeBps: 50, estimated: false };
+    const own = { kind: 'hevn' as const, amount: '2', feeBps: 20, estimated: false };
+    assert.equal(fee({ feeAmount: 2, fees: [conversion, own] }), '2.00 USDC + 4.99 USDC for the conversion, inside the rate');
+    assert.equal(fee({ feeAmount: 0, fees: [{ ...conversion, estimated: true }] }), '0.00 USDC + about 4.99 USDC for the conversion, inside the rate');
+    assert.equal(fee({ feeAmount: 0, giftCredit: '2', fees: [conversion, own] }), '0.00 USDC + 4.99 USDC for the conversion, inside the rate');
+    const swift = [
+      { ...conversion, amount: '69.744532' },
+      { ...own, kind: 'bank_transfer' as const, amount: '21.472873' },
+      { ...own, amount: '25' },
+    ];
+    assert.equal(fee({ feeAmount: 86.476836, fees: swift }), `86.476836 USDC + 29.740569 USDC for the conversion, inside the rate`);
+    assert.equal(fee({ feeAmount: 42, fees: [{ ...conversion, amount: '40' }, own] }), '42.00 USDC');
   });
 
   it('refuses a payout quote that differs from the order before submitting it, from every source', async () => {
