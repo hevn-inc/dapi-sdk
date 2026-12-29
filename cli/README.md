@@ -109,15 +109,16 @@ you typed and what the prompt showed:
   quote matches the typed amount, the fee ceiling and the minimum received shown. The amount is as quoted by
   HEVN and is not re-derived from what is signed. The prompt says so, and the receipt shows how the payment
   was signed.
-- A bank payout that cannot be priced beforehand is not offered for signing.
+- A payout is priced with a real quote before the review, and that same quote is what gets submitted after you
+  confirm. A payout that cannot be quoted is not offered for signing.
 - A payout to a bank recipient always goes through a bank account of the account that pays, and the app sends
   its `bnk_` id. From a sub account it is a bank account opened on that sub account; from the main account it is
   the one the recipient's payment options name for the balance that pays (`sourceAccounts`). With one it is used,
   with several you pick, and it is shown in the review and in the prompt as "Paid through". With none, the wizard
   stops before the review and offers to request bank details for that account in Deposit. On-chain payouts and
   moves need no bank account. A bank account with its own USD or EUR balance is listed under the main USDC account.
-- A quote whose booked terms differ from what you approved (amount, currency, fee ceiling, minimum received)
-  is refused before anything is signed.
+- A quote whose terms differ from what you approved (amount, recipient, currency, fee ceiling, minimum received)
+  is refused before anything is submitted or signed.
 - When your account needs a second approver, HEVN files the payment as a transfer request instead of asking
   for a signature. The receipt says "not signed: filed as a transfer request", and a person approves it in the
   HEVN app.
@@ -126,8 +127,8 @@ Every order carries one request key, created when the order is built and kept wi
 once per order and keeps it; a retry signs that same quote again, and HEVN never pays one quote twice.
 
 - If the app refuses to sign, or the request is rejected before any signature was posted, the receipt says
-  "nothing was signed"; `r` retries the same booked quote (a fresh one when it expired) and `Esc` goes back to
-  the review.
+  "nothing was signed"; `r` retries the same quote and `Esc` goes back to the review. When the quote of a swap
+  or a move expired, `r` books a fresh one; an expired payout has to be priced again from the recipient step.
 - Once a signature was posted for an order, the order is remembered for the session. If no final answer comes
   back, the receipt says the outcome is unknown, and it stays so through any later failure: the only choices
   are `r` (retry the same quote, which cannot pay twice) and `a` (check Activity). A retry that finds the

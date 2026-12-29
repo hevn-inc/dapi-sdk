@@ -49,14 +49,14 @@ export class DemoBackend {
     quotes: Answer[];
     prepares: Answer[];
     submits: (Answer | 'drop' | 'lost')[];
-    estimates: Answer[];
+    books: Answer[];
     mode?: 'deposit_address' | 'message_signature' | 'transaction';
     debitAmount?: string;
     quoteAmount?: string;
     capabilityBank?: string | null;
     banks: Answer[];
     accounts: Answer[];
-  } = { quotes: [], prepares: [], submits: [], estimates: [], banks: [], accounts: [] };
+  } = { quotes: [], prepares: [], submits: [], books: [], banks: [], accounts: [] };
   readonly environment: Environment;
   readonly now: () => number;
   readonly main: Record<string, string> = { USDC: '48210.55', EURC: '9120.00', RD: '2500.00' };
@@ -375,6 +375,8 @@ export class DemoBackend {
   }
 
   private submit(call: DemoCall): Answer {
+    const scripted = this.script.books.shift();
+    if (scripted) return scripted;
     const payment = this.payments.get(String(call.body?.quoteId));
     if (!payment) return [404, DemoBackend.refusal('not_found', 'No such quote')];
     if (payment.status === 'quoted') payment.status = 'submitted';
@@ -589,22 +591,6 @@ export class DemoBackend {
               body?.fromToken as string | undefined,
               body?.toToken as string | undefined,
             ),
-          ],
-      ],
-      [
-        'POST',
-        /^\/payouts\/quote\/dry_run$/,
-        ({ body }) =>
-          this.script.estimates.shift() ?? [
-            200,
-            {
-              amountTo: Number(Money.sum([String(body?.amount), '-1.50'])),
-              currencyTo: body?.rail === 'sepa' ? 'EUR' : 'USD',
-              minAmount: 5,
-              fee: 0.5,
-              fixedFee: 1,
-              flatFee: null,
-            },
           ],
       ],
       ['POST', /^\/payouts\/quote$/, (call) => this.payoutQuote(call)],

@@ -118,12 +118,18 @@ export class Orders {
         ['At least', `${Money.show(quote.minToAmount ?? quote.toAmount)} ${quote.toCurrency}`],
       ];
     }
-    const { contact, estimate } = transfer;
+    const { contact, quote } = transfer;
     rows.push(['To', contact.name], ...Describe.destination(contact).slice(1), ['Amount', `${Money.show(amount)} ${source.token}`]);
     if (transfer.bank) rows.push(['Paid through', transfer.bank.label]);
-    if (estimate)
-      rows.push(['Fee', `at most ${Money.show(Desk.fees(estimate))}`], ['Recipient gets', `at least ${Money.show(estimate.toAmount)} ${estimate.toCurrency}`]);
-    else rows.push(['Fee', 'none'], ['Recipient gets', `${Money.show(amount)} ${source.token}`]);
+    rows.push(
+      ['Fee', quote.feeAmount == null ? 'not stated by HEVN' : `at most ${Money.show(quote.feeAmount)} ${quote.feeCurrency ?? ''}`],
+      [
+        'Recipient gets',
+        quote.estimated
+          ? `about ${Money.show(quote.toAmount)} ${quote.toCurrency}, set by the bank after submit`
+          : `at least ${Money.show(quote.minToAmount ?? quote.toAmount)} ${quote.toCurrency}`,
+      ],
+    );
     if (transfer.paymentReference) rows.push(['Reference', transfer.paymentReference]);
     if (transfer.purpose) rows.push(['Purpose', transfer.purpose]);
     return rows;

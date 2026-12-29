@@ -154,7 +154,7 @@ await hevn.own.payouts.send({ contactId: 'ct_ardenne', amount: 40, sourceAccount
   reads itself.
 - Under dual approval, sign a payout a person approved with `options.proposalId`. A payout the account files for
   approval instead returns `receipt.status: 'proposed'` and signs nothing.
-- `payouts.estimate` prices a bank payout first (`/payouts/quote/dry_run`), and `payouts.capabilities(contactId)` lists
+- `payouts.quote` prices a payout to a contact before anything is submitted, and `payouts.capabilities(contactId)` lists
   the routes a contact can be paid by.
 
 ### The bank account of a payout
@@ -202,7 +202,7 @@ The same calls on `hevn.own`, `hevn.connect.client(…)`, `hevn.clients.client(�
 | `contacts`     | `create`, `list({ limit, offset })`, `all()`, `get`, `update`, `remove`, `validate`, `capabilities`      |
 | `banks`        | `list()`, `open({ product, accountId? })`, `products()`, `requests()`, `depositRate(rail)`               |
 | `payins`       | `capabilities`, `quote`, `submit`, `status`, `cancel`, `pending`                                         |
-| `payouts`      | `capabilities`, `estimate`, `quote`, `submit`, `status`, `funding`, `cancel`, `book`, `fromWallet`       |
+| `payouts`      | `capabilities`, `quote`, `submit`, `status`, `funding`, `cancel`, `book`, `fromWallet`                   |
 | `transactions` | `list({ limit, offset, accountId? })`, `get`, `status(quoteId)`, `update`, `sync`, `export(query, file)` |
 | `accounts`     | `list()`, `get(id)`, `register({ chain, address, label? })`, `archive(id)`                               |
 | `approvals`    | `request({ quoteId })`, `list`, `get`, `cancel`: transfer requests a person approves                     |
@@ -283,7 +283,7 @@ from the typed data. That a deposit address belongs to the payee is HEVN's word.
 | `hevn.externalWallets`, `ExternalWalletClient`        | Removed by the API. External accounts stay: `accounts.register`, `payouts.fromWallet` |
 | `IntegratorAccount`                                   | `OwnAccount` (`hevn.own`)                                                             |
 | `payouts.create`, `payouts.get`, `payouts.confirm`    | `payouts.quote` + `payouts.submit`, `payouts.status`, signing through `/signing/*`    |
-| `payouts.preview(rail, amount)`                       | `payouts.estimate({ amount, rail })`                                                  |
+| `payouts.preview(rail, amount)`                       | `payouts.quote({ contactId, amount, bankAccountId })`                                 |
 | `payouts.book(…, { idempotencyKey })` → `Payout`      | `payouts.book(input)` → `{ quote, submission }`                                       |
 | `connect.session({ action: 'sign', payoutId })`       | `payouts.signSession(quoteId, redirectUri)`; `payoutId` is the bare quote id          |
 | `swaps.preview`, `swaps.get`                          | `swaps.quote`, `swaps.status`                                                         |

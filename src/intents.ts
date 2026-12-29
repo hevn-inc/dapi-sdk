@@ -186,6 +186,7 @@ export interface PayoutQuote extends Quote {
   depositToken: string | null;
   recipientAddress: string | null;
   paymentReference: string | null;
+  estimated?: boolean;
 }
 
 export interface SwapQuote extends Quote {
@@ -213,24 +214,6 @@ export interface PayoutSubmitInput {
 }
 
 export type PayoutInput = PayoutQuoteInput & PayoutSubmitInput;
-
-export interface PayoutEstimateInput {
-  amount: number;
-  rail?: string;
-  type?: string;
-  tokenTo?: string;
-  chainTo?: string;
-  sourceAccount?: WalletToken;
-}
-
-export interface PayoutEstimate {
-  currencyTo: string;
-  amountTo: number;
-  minAmount: number;
-  fee: number | null;
-  fixedFee: number | null;
-  flatFee: number | null;
-}
 
 export type FundingStatus = 'awaiting' | 'funded' | 'expired' | 'cancelled';
 
