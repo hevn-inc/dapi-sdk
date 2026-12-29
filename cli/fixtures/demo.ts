@@ -49,14 +49,14 @@ export class DemoBackend {
     quotes: Answer[];
     prepares: Answer[];
     submits: (Answer | 'drop' | 'lost')[];
-    estimates: Answer[];
+    books: (Answer | 'lost')[];
     mode?: 'deposit_address' | 'message_signature' | 'transaction';
     debitAmount?: string;
     quoteAmount?: string;
     capabilityBank?: string | null;
     banks: Answer[];
     accounts: Answer[];
-  } = { quotes: [], prepares: [], submits: [], estimates: [], banks: [], accounts: [] };
+  } = { quotes: [], prepares: [], submits: [], books: [], banks: [], accounts: [] };
   readonly environment: Environment;
   readonly now: () => number;
   readonly main: Record<string, string> = { USDC: '48210.55', EURC: '9120.00', RD: '2500.00' };
@@ -275,8 +275,15 @@ export class DemoBackend {
     const [, { banks }] = this.banks() as [number, { banks: ReturnType<DemoBackend['bank']>[] }];
     const bank = banks.find((row) => row.id === bankId);
     if (!bank || bank.status !== 'active') return [400, DemoBackend.refusal('invalid_request', 'The bank account is unknown or not active')];
-    if ((bank.accountId ?? null) !== (this.subs.some((account) => account.id === source) ? source : null))
-      return [409, DemoBackend.refusal('payout_bank_mismatch', 'The bank account was opened on another account')];
+    if ((bank.accountId ?? bank.railCurrency) !== source) {
+      const details = {
+        sourceAccount: source,
+        ownerAccount: bank.accountId ? null : bank.railCurrency,
+        ownerAccountId: bank.accountId,
+        bankAccountId: bank.id,
+      };
+      return [409, DemoBackend.refusal('payout_bank_mismatch', 'The bank account belongs to another account', details)];
+    }
     return null;
   }
 
@@ -358,7 +365,8 @@ export class DemoBackend {
         feeCurrency: token,
         rate: 1,
         expiresAt: new Date(this.now() + 120_000).toISOString(),
-        contactId: body.contactId ?? null,
+        estimated: false,
+        fees: contact?.bank ? [{ kind: 'hevn', amount: '1.5', feeBps: null, estimated: false }] : [],
         depositAddress: null,
         depositToken: token,
         recipientAddress: contact?.crypto?.address ?? null,
@@ -368,9 +376,12 @@ export class DemoBackend {
   }
 
   private submit(call: DemoCall): Answer {
+    const scripted = this.script.books.shift();
+    if (scripted && scripted !== 'lost') return scripted;
     const payment = this.payments.get(String(call.body?.quoteId));
     if (!payment) return [404, DemoBackend.refusal('not_found', 'No such quote')];
     if (payment.status === 'quoted') payment.status = 'submitted';
+    if (scripted === 'lost') throw new TypeError('fetch failed');
     const mode = this.script.mode ?? 'deposit_address';
     return [
       200,
@@ -584,22 +595,6 @@ export class DemoBackend {
             ),
           ],
       ],
-      [
-        'POST',
-        /^\/payouts\/quote\/dry_run$/,
-        ({ body }) =>
-          this.script.estimates.shift() ?? [
-            200,
-            {
-              amountTo: Number(Money.sum([String(body?.amount), '-1.50'])),
-              currencyTo: body?.rail === 'sepa' ? 'EUR' : 'USD',
-              minAmount: 5,
-              fee: 0.5,
-              fixedFee: 1,
-              flatFee: null,
-            },
-          ],
-      ],
       ['POST', /^\/payouts\/quote$/, (call) => this.payoutQuote(call)],
       ['POST', /^\/(?:payouts|moves)\/quote\/submit$/, (call) => this.submit(call)],
       ['POST', /^\/signing\/payload$/, (call) => this.prepare(call)],
@@ -627,6 +622,7 @@ export class DemoBackend {
                 method: bank.method,
                 rail: bank.method,
                 currency: bank.currency,
+                sourceAccounts: ['USDC'],
                 available: true,
                 minAmount: 5,
                 maxAmount: 250000,

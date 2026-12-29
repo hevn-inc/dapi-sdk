@@ -179,6 +179,14 @@ export interface Quote {
   [field: string]: unknown;
 }
 
+export interface PayoutFeeLine {
+  kind: 'fx' | 'off_ramp' | 'bank_transfer' | 'hevn';
+  amount: string;
+  feeBps?: number | null;
+  bankName?: string | null;
+  estimated?: boolean;
+}
+
 export interface PayoutQuote extends Quote {
   paymentChannel: string;
   contactId: string | null;
@@ -186,6 +194,9 @@ export interface PayoutQuote extends Quote {
   depositToken: string | null;
   recipientAddress: string | null;
   paymentReference: string | null;
+  estimated?: boolean;
+  fees?: PayoutFeeLine[];
+  giftCredit?: string | null;
 }
 
 export interface SwapQuote extends Quote {
@@ -213,24 +224,6 @@ export interface PayoutSubmitInput {
 }
 
 export type PayoutInput = PayoutQuoteInput & PayoutSubmitInput;
-
-export interface PayoutEstimateInput {
-  amount: number;
-  rail?: string;
-  type?: string;
-  tokenTo?: string;
-  chainTo?: string;
-  sourceAccount?: WalletToken;
-}
-
-export interface PayoutEstimate {
-  currencyTo: string;
-  amountTo: number;
-  minAmount: number;
-  fee: number | null;
-  fixedFee: number | null;
-  flatFee: number | null;
-}
 
 export type FundingStatus = 'awaiting' | 'funded' | 'expired' | 'cancelled';
 
@@ -418,6 +411,7 @@ export interface ContactList {
 
 export interface CapabilityOption {
   bankAccountId?: string | null;
+  sourceAccounts?: WalletToken[];
   available: boolean;
   minAmount?: number | null;
   fixedFee?: number | null;

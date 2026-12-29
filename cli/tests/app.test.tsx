@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { ENVIRONMENTS, HevnApiError, SigningKey, type Contact, type SwapQuote } from '@hevn/dapi-sdk';
+import { ENVIRONMENTS, HevnApiError, IntentRefused, SigningKey, type Contact, type PayoutQuote, type SwapQuote } from '@hevn/dapi-sdk';
 
 import { DemoBackend } from '../fixtures/demo.ts';
 import { Commands } from '../src/commands.ts';
-import { Amount, Desk, Failure, type AccountRow, type Estimate } from '../src/desk.ts';
+import { Amount, Desk, Failure, type AccountRow, type RouteOption } from '../src/desk.ts';
 import { Launch } from '../src/launch.tsx';
 import { Orders } from '../src/screens/send.tsx';
 import { Flow, Money } from '../src/money.ts';
@@ -187,13 +187,18 @@ describe('signing through the real SDK', () => {
     const prompt = stage.frame();
     assert.match(prompt, /IBAN\s+FR7630006000011234567890189/);
     assert.match(prompt, /Recipient id\s+ct_ardenne/);
-    assert.match(prompt, /Fee\s+at most 1\.50/);
+    assert.match(prompt, /Fee\s+1\.50 USDC, any conversion fee is inside the rate/);
     assert.match(prompt, /Recipient gets\s+at least 4,199\.00 EUR/);
     assert.match(prompt, /order bound to your main account/);
     assert.doesNotMatch(prompt, /debits exactly/);
     await stage.press(enter);
     await stage.wait(300);
-    assert.equal(stage.backend.sent('/payouts/quote')[0].body?.bankAccountId, 'bnk_eu');
+    const quotes = stage.backend.sent('/payouts/quote');
+    assert.deepEqual([quotes.length, quotes[0].body?.bankAccountId], [1, 'bnk_eu']);
+    assert.deepEqual(
+      stage.backend.sent('/payouts/quote/submit').map((call) => call.body?.quoteId),
+      [...stage.backend.payments.keys()],
+    );
     assert.match(stage.frame(), /Signed as\s+An order bound to your main account, amount as quoted/);
     stage.close();
   });
@@ -215,7 +220,7 @@ describe('signing through the real SDK', () => {
     await differs.press(enter);
     await differs.wait(300);
     assert.match(differs.frame(), /Refused to sign \(quote_mismatch\)/);
-    assert.equal(differs.backend.sent('/signing/payload').length, 0);
+    assert.equal(differs.backend.sent('/payouts/quote/submit').length + differs.backend.sent('/signing/payload').length, 0);
     differs.close();
   });
 
@@ -278,11 +283,11 @@ describe('signing through the real SDK', () => {
     await quoted.press('y', enter);
     await quoted.type('4200');
     await quoted.press(enter);
-    assert.equal(quoted.backend.sent('/payouts/quote').length, 0);
+    assert.equal(quoted.backend.sent('/payouts/quote/submit').length, 0);
     await quoted.type('4200.50');
     await quoted.press(enter);
     await quoted.wait(300);
-    assert.equal(quoted.backend.sent('/payouts/quote').length, 1);
+    assert.equal(quoted.backend.sent('/payouts/quote/submit').length, 1);
     quoted.close();
   });
 
@@ -311,20 +316,36 @@ describe('signing through the real SDK', () => {
     assert.match(stage.frame(), /THIS SUB ACCOUNT HAS NO BANK ACCOUNT FOR THIS PAYMENT/);
     assert.doesNotMatch(stage.frame(), /REVIEW/);
     await stage.press(enter);
-    assert.equal(stage.backend.sent('/payouts/quote').length + stage.backend.sent('/payouts/quote/dry_run').length, 0);
+    assert.equal(stage.backend.sent('/payouts/quote').length, 0);
     await stage.press('d');
     await stage.wait(200);
     assert.match(stage.frame(), /DEPOSIT INTO INVESTOR-2077 · USDC/);
     stage.close();
   });
 
+  it('offers the main account only the bank accounts of the balance that pays', async () => {
+    const stage = await Stage.open({ start: { section: 'send', intent: 'EURC' } });
+    await stage.press(down, down, enter);
+    await stage.type('40');
+    await stage.press(enter, enter, enter);
+    await stage.wait(200);
+    assert.match(stage.frame(), /THE MAIN EURC ACCOUNT HAS NO BANK ACCOUNT FOR THIS PAYMENT/);
+    assert.match(stage.frame(), /Main account · EURC has none that can pay Ardenne/);
+    assert.equal(stage.backend.sent('/payouts/quote').length, 0);
+    stage.close();
+  });
+
   it('is backed by an API that enforces the bank rule for account sources', async () => {
     const { own } = DemoBackend.desk({ now: () => Stage.NOW }).desk.hevn;
-    const book = (sourceAccount: 'USDC' | `acc_${string}`, bankAccountId: string | undefined) =>
+    const book = (sourceAccount: 'USDC' | 'EURC' | `acc_${string}`, bankAccountId: string | undefined) =>
       own.payouts.quote({ contactId: 'ct_ardenne', amount: 10, sourceAccount, bankAccountId });
     await assert.rejects(book('acc_inv1042', undefined), { status: 422, code: 'payout_bank_required' });
     await assert.rejects(book('acc_inv1042', 'bnk_eu'), { status: 409, code: 'payout_bank_mismatch' });
     await assert.rejects(book('USDC', 'bnk_usacc_inv1042'), { status: 409, code: 'payout_bank_mismatch' });
+    await assert.rejects(book('EURC', 'bnk_eu'), {
+      code: 'payout_bank_mismatch',
+      details: { sourceAccount: 'EURC', ownerAccount: 'USDC', ownerAccountId: null, bankAccountId: 'bnk_eu' },
+    });
     assert.match((await book('acc_inv1042', 'bnk_usacc_inv1042')).quoteId, /^po_demo/);
     await assert.rejects(book('USDC', undefined), { status: 422, code: 'payout_bank_required' });
     await assert.rejects(book('USDC', 'bnk_nope'), { status: 400, code: 'invalid_request' });
@@ -333,7 +354,7 @@ describe('signing through the real SDK', () => {
       Failure.line(new HevnApiError(422, DemoBackend.refusal('payout_bank_required', 'x'))),
       /^A payout to a bank recipient must name the bank account it goes through \(payout_bank_required, HTTP 422\)$/,
     );
-    assert.match(Failure.line(new HevnApiError(409, DemoBackend.refusal('payout_bank_mismatch', 'x'))), /opened on another of your accounts/);
+    assert.match(Failure.line(new HevnApiError(409, DemoBackend.refusal('payout_bank_mismatch', 'x'))), /belongs to another of your accounts/);
     const faucet = new HevnApiError(409, {
       error: { code: 'sandbox_faucet_balance_too_high', message: 'x', details: { balance: '3', threshold: '1', token: 'USDC' } },
     });
@@ -361,14 +382,143 @@ describe('signing through the real SDK', () => {
   it('will not offer to sign a bank payout that could not be priced', async () => {
     const stage = await Stage.open({
       start: { section: 'send' },
-      prepare: (backend) => backend.script.estimates.push([422, DemoBackend.refusal('payout_not_available', 'No price for this method')]),
+      prepare: (backend) => backend.script.quotes.push([422, DemoBackend.refusal('payout_not_available', 'No price for this method')]),
     });
     await stage.toSigning(TO_BANK, '4200.5', [enter, enter]);
     await stage.press(enter);
     assert.match(stage.frame(), /No price for this method \(payout_not_available, HTTP 422\)/);
     assert.doesNotMatch(stage.frame(), /Sign with your signing key/);
-    assert.equal(stage.backend.sent('/payouts/quote').length, 0);
+    assert.equal(stage.backend.sent('/payouts/quote/submit').length, 0);
     stage.close();
+  });
+
+  it('does not promise a minimum when the bank sets the final amount', async () => {
+    const { desk } = DemoBackend.desk({ now: () => Stage.NOW });
+    const { accounts } = await desk.holdings();
+    const { items } = await desk.contacts();
+    const source = accounts.find((account) => account.ref === 'USDC')!;
+    const contact = items.find((entry) => entry.id === 'ct_ardenne')!;
+    const [option] = (await desk.routes(contact, '40')).options;
+    const priced = await desk.price({ kind: 'payout', source, contact, amount: '40', option, bank: { bankId: 'bnk_eu', label: 'EU' } });
+    assert.ok(priced.kind === 'payout');
+    const received = (change: Partial<PayoutQuote>) => Orders.received({ ...priced, quote: { ...priced.quote, ...change } });
+    assert.equal(received({ estimated: true }), 'about 38.50 EUR, the bank may set the final amount');
+    assert.equal(received({ estimated: false }), 'at least 38.50 EUR');
+    assert.equal(received({ estimated: undefined }), 'about 38.50 EUR, the bank may set the final amount');
+    assert.equal(received({ paymentChannel: 'onchain', toCurrency: 'USDC', toAmount: 40 }), '40.00 USDC');
+    const fee = (change: Partial<PayoutQuote>) => Orders.fee({ ...priced, quote: { ...priced.quote, ...change } });
+    assert.equal(fee({ feeAmount: 0, toCurrency: 'USDC', toAmount: 40 }), 'none');
+    assert.equal(fee({ feeAmount: 0, toCurrency: 'USD', toAmount: 40, minToAmount: 40 }), 'none');
+    assert.equal(fee({ feeAmount: 0, toCurrency: 'USD', toAmount: 39, minToAmount: 39 }), 'included in the amount received');
+    assert.equal(fee({ paymentChannel: 'onchain', feeAmount: 0, toCurrency: 'USDT', toAmount: 39.7 }), 'included in the amount received');
+    assert.doesNotMatch(fee({ feeAmount: 5e-7, toCurrency: 'USD' }), /none/);
+    assert.equal(fee({ feeAmount: 2, toCurrency: 'USD' }), '2.00 USDC');
+    const conversion = { kind: 'fx' as const, amount: '4.99', feeBps: 50, estimated: false };
+    const own = { kind: 'hevn' as const, amount: '2', feeBps: 20, estimated: false };
+    assert.equal(fee({ feeAmount: 2, fees: [conversion, own] }), '2.00 USDC + 4.99 USDC for the conversion, inside the rate');
+    assert.equal(fee({ feeAmount: 0, fees: [{ ...conversion, estimated: true }] }), '0.00 USDC + about 4.99 USDC for the conversion, inside the rate');
+    assert.equal(fee({ feeAmount: 0, giftCredit: '2', fees: [conversion, own] }), '0.00 USDC + 4.99 USDC for the conversion, inside the rate');
+    const swift = [
+      { ...conversion, amount: '69.744532' },
+      { ...own, kind: 'bank_transfer' as const, amount: '21.472873' },
+      { ...own, amount: '25' },
+    ];
+    assert.equal(fee({ feeAmount: 86.476836, fees: swift }), `86.476836 USDC + 29.740569 USDC for the conversion, inside the rate`);
+    assert.equal(fee({ feeAmount: 42, fees: [{ ...conversion, amount: '40' }, own] }), '42.00 USDC');
+  });
+
+  it('refuses a payout quote that differs from the order before submitting it, from every source', async () => {
+    const { desk, backend } = DemoBackend.desk({ now: () => Stage.NOW });
+    const { accounts } = await desk.holdings();
+    const { items } = await desk.contacts();
+    const [ardenne, vault] = ['ct_ardenne', 'ct_vault'].map((id) => items.find((contact) => contact.id === id)!);
+    const [main, sub] = ['USDC', 'acc_inv1042'].map((ref) => accounts.find((account) => account.ref === ref)!);
+    const [option] = (await desk.routes(ardenne, '40')).options;
+    const requests = [
+      { kind: 'payout' as const, source: main, contact: vault, amount: '40' },
+      { kind: 'payout' as const, source: sub, contact: vault, amount: '40' },
+      { kind: 'payout' as const, source: main, contact: ardenne, amount: '40', option, bank: { bankId: 'bnk_eu', label: 'EU' } },
+      { kind: 'payout' as const, source: sub, contact: ardenne, amount: '40', option, bank: { bankId: 'bnk_usacc_inv1042', label: 'US' } },
+    ];
+    for (const request of requests) {
+      const priced = await desk.price(request);
+      assert.equal(priced.kind, 'payout');
+      const changes: Partial<PayoutQuote>[] = [{ fromAmount: 41 }, { contactId: 'ct_other' }, ...(request.option ? [{ toCurrency: 'USD' }] : [])];
+      for (const change of changes) {
+        const transfer = { ...request, quote: { ...(priced.quote as PayoutQuote), ...change } };
+        const result = await desk.send({ transfer, idempotencyKey: JSON.stringify([request, change]) });
+        assert.equal(result.outcome, 'unsigned');
+        assert.ok(result.outcome === 'unsigned' && result.error instanceof IntentRefused && result.error.code === 'quote_mismatch');
+      }
+    }
+    assert.equal(backend.sent('/payouts/quote/submit').length + backend.sent('/signing/payload').length, 0);
+  });
+
+  it('signs nothing when the confirmed quote expired, and asks to price it again', async () => {
+    const stage = await Stage.open({
+      start: { section: 'send' },
+      prepare: (backend) => backend.script.books.push([410, DemoBackend.refusal('quote_expired', 'This quote expired 5 seconds ago. Request a new quote.')]),
+    });
+    await stage.toSigning(TO_BANK, '4200.5', [enter, enter]);
+    await stage.press(enter);
+    await stage.wait(300);
+    assert.match(stage.frame(), /The price expired before it was signed \(quote_expired, HTTP 410\)/);
+    assert.match(stage.frame(), /✗ Verify and sign\s+nothing was signed/);
+    assert.deepEqual([stage.backend.sent('/payouts/quote').length, stage.backend.sent('/signing/payload').length], [1, 0]);
+    assert.equal(stage.desk.pending, null);
+    assert.doesNotMatch(stage.frame(), /retry with the same key/);
+    await stage.press('r');
+    assert.equal(stage.backend.sent('/payouts/quote/submit').length, 1);
+    await stage.press('p');
+    await stage.wait(200);
+    assert.match(stage.frame(), /REVIEW · PAY ARDENNE/);
+    assert.match(stage.frame(), /The price is valid until \d\d:\d\d:\d\d UTC/);
+    assert.equal(stage.backend.sent('/payouts/quote').length, 2);
+    await stage.press(enter);
+    await stage.press(enter);
+    await stage.wait(300);
+    const [expired, fresh] = stage.backend.sent('/payouts/quote/submit').map((call) => call.body?.quoteId);
+    assert.notEqual(expired, fresh);
+    assert.equal(stage.backend.sent('/signing/submit').length, 1);
+    stage.close();
+  });
+
+  it('never offers a new price once a signature was posted, even when the quote then expires', async () => {
+    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.submits.push('drop') });
+    await stage.toSigning(TO_BANK, '4200.5', [enter, enter]);
+    await stage.press(enter);
+    await stage.wait(300);
+    stage.backend.script.prepares.push([410, DemoBackend.refusal('quote_expired', 'This quote expired')]);
+    await stage.press('r');
+    await stage.wait(300);
+    assert.match(stage.frame(), /Outcome unknown/i);
+    assert.doesNotMatch(stage.frame(), /price it again/);
+    await stage.press('p');
+    await stage.wait(200);
+    assert.equal(stage.backend.sent('/payouts/quote').length, 1);
+    stage.close();
+  });
+
+  it('submits the same quote again, with its reference and purpose, when the answer to a submit is lost', async () => {
+    const { desk, backend } = DemoBackend.desk({ now: () => Stage.NOW, confirmDeadlineMs: -1 });
+    const { accounts } = await desk.holdings();
+    const { items } = await desk.contacts();
+    const source = accounts.find((account) => account.ref === 'USDC')!;
+    const contact = items.find((entry) => entry.id === 'ct_ardenne')!;
+    const [option] = (await desk.routes(contact, '40')).options;
+    const bank = { bankId: 'bnk_eu', label: 'EU' };
+    const transfer = await desk.price({ kind: 'payout', source, contact, amount: '40', option, bank, paymentReference: 'INV-7', purpose: 'services' });
+    const order = { transfer, idempotencyKey: 'lost' };
+    backend.script.books.push('lost');
+    assert.equal((await desk.send(order)).outcome, 'unsigned');
+    assert.equal((await desk.send(order)).outcome, 'done');
+    const { quoteId } = transfer.quote;
+    const body = { quoteId, paymentReference: 'INV-7', purpose: 'services' };
+    assert.deepEqual(
+      backend.sent('/payouts/quote/submit').map((call) => call.body),
+      [body, body],
+    );
+    assert.deepEqual([backend.sent('/payouts/quote').length, backend.sent('/signing/submit').length], [1, 1]);
   });
 
   it('rejects any comma visibly, typed or pasted, and stops an amount above the balance', async () => {
@@ -504,9 +654,9 @@ describe('bank accounts', () => {
     await stage.type('4200.5');
     await stage.press(enter, enter, enter);
     await stage.wait(200);
-    assert.match(stage.frame(), /THE MAIN ACCOUNT HAS NO BANK ACCOUNT FOR THIS PAYMENT/);
+    assert.match(stage.frame(), /THE MAIN USDC ACCOUNT HAS NO BANK ACCOUNT FOR THIS PAYMENT/);
     await stage.press(enter);
-    assert.equal(stage.backend.sent('/payouts/quote').length + stage.backend.sent('/payouts/quote/dry_run').length, 0);
+    assert.equal(stage.backend.sent('/payouts/quote').length, 0);
     stage.close();
   });
 
@@ -636,7 +786,25 @@ describe('rules and helpers', () => {
     createdAt: '',
     crypto: { chain: 'base', token: 'USDC', address: '0x52e7B0a9C3d418F6a07E2b95D1c8A4f306B9e7D1' },
   } as Contact;
-  const estimate: Estimate = { toAmount: '3.5', toCurrency: 'EUR', feeAmount: '0.5', fixedFee: '1.00' };
+  const option = { method: 'sepa', currency: 'EUR' } as RouteOption;
+  const payout: PayoutQuote = {
+    quoteId: 'po_1',
+    paymentChannel: 'iban',
+    fromAmount: 5,
+    fromCurrency: 'USDC',
+    toAmount: 3.5,
+    toCurrency: 'EUR',
+    rate: 1,
+    feeAmount: 1.5,
+    feeCurrency: 'USDC',
+    minToAmount: null,
+    expiresAt: null,
+    contactId: null,
+    depositAddress: null,
+    depositToken: 'USDC',
+    recipientAddress: null,
+    paymentReference: null,
+  };
 
   it('allows only a debit wherever the destination is known, and pins the quote elsewhere', () => {
     assert.deepEqual(Desk.expectation({ kind: 'move', source: main, destination: sub, amount: '5', quote }), {
@@ -645,13 +813,13 @@ describe('rules and helpers', () => {
       allow: ['debit'],
       quote: { fromAmount: '5', toAmount: '5' },
     });
-    assert.deepEqual(Desk.expectation({ kind: 'payout', source: main, contact: vault, amount: '5' }).allow, ['debit']);
-    assert.deepEqual(Desk.expectation({ kind: 'payout', source: sub, contact: bank, amount: '5', estimate }).allow, ['debit']);
-    assert.deepEqual(Desk.expectation({ kind: 'payout', source: main, contact: bank, amount: '5', estimate }), {
+    assert.deepEqual(Desk.expectation({ kind: 'payout', source: main, contact: vault, amount: '5', quote: payout }).allow, ['debit']);
+    assert.deepEqual(Desk.expectation({ kind: 'payout', source: sub, contact: bank, amount: '5', option, quote: payout }).allow, ['debit']);
+    assert.deepEqual(Desk.expectation({ kind: 'payout', source: main, contact: bank, amount: '5', option, quote: payout }), {
       debit: { token: 'USDC', from: DemoBackend.WALLET, address: undefined },
       intent: { smartWallet: DemoBackend.WALLET },
       allow: undefined,
-      quote: { fromAmount: '5', toCurrency: 'EUR', minToAmount: '3.5', maxFeeAmount: '1.50' },
+      quote: { fromAmount: '5', toCurrency: 'EUR' },
     });
     assert.deepEqual(Desk.expectation({ kind: 'move', source: main, destination: row('EURC', 'main', 'EURC', DemoBackend.WALLET), amount: '5', quote }).quote, {
       fromAmount: '5',
@@ -726,8 +894,11 @@ describe('rules and helpers', () => {
       Orders.guarantee({ kind: 'move', source: main, destination: sub, amount: '5', quote }),
       /debits exactly 5\.00 USDC from this account to the destination above\.$/,
     );
-    assert.match(Orders.guarantee({ kind: 'payout', source: sub, contact: bank, amount: '5', estimate }), /debits exactly 5\.00 USDC from this account\.$/);
-    assert.match(Orders.guarantee({ kind: 'payout', source: main, contact: bank, amount: '5', estimate }), /as quoted by HEVN/);
+    assert.match(
+      Orders.guarantee({ kind: 'payout', source: sub, contact: bank, amount: '5', option, quote: payout }),
+      /debits exactly 5\.00 USDC from this account\.$/,
+    );
+    assert.match(Orders.guarantee({ kind: 'payout', source: main, contact: bank, amount: '5', option, quote: payout }), /as quoted by HEVN/);
     assert.equal(Orders.height(['title'], [['To', 'x'.repeat(10)]], 40), 8);
     assert.equal(Orders.height(['title'.repeat(20)], [['To', 'x'.repeat(60)]], 40), 12);
   });

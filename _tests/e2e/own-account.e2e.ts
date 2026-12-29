@@ -47,9 +47,12 @@ describe('the integrator account against the sandbox', { skip: typeof env === 's
     assert.match(await example(sbx, 'common/virtual-account', ['own', 'eu']), /^virtual account eu /m);
   });
 
-  it('bank-payout.ts pays a SEPA beneficiary and has the bank side settle it', async () => {
+  it('bank-payout.ts pays a SEPA beneficiary from the account its bank belongs to and has the bank side settle it', async (t) => {
+    await fundOwnWallet(hevn, 1);
+    await fundOwnWallet(hevn, 1, 'EURC');
     const output = await example(sbx, 'own-account/bank-payout', ['1.00', 'settled']);
-    if (/^no route yet/m.test(output)) return;
+    if (/^no route yet/m.test(output)) return t.skip('no route yet');
+    assert.match(field(output, /^payout .* from (\S+)$/m), /^(USDC|EURC|RD)$/);
     assert.equal(field(output, /^bank payout (\S+)/m), 'completed');
   });
 

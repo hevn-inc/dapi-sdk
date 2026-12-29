@@ -21,18 +21,17 @@ await Example.run(async () => {
   });
   const capabilities = await own.payouts.capabilities(contact.id, { amount: Number(amount) });
   const option = capabilities.options.find((candidate) => candidate.available && candidate.bankAccountId);
-  if (!option) {
+  const sourceAccount = option?.sourceAccounts?.[0];
+  if (!option?.bankAccountId || !sourceAccount) {
     console.log('no route yet', capabilities.blockers);
     return;
   }
-  const estimate = await own.payouts.estimate({ amount: Number(amount), rail: String(option.rail ?? 'sepa') });
-  console.log('estimate', estimate.amountTo, estimate.currencyTo, 'fee', estimate.fee ?? 0);
   const { quote, receipt } = await own.payouts.send(
-    { contactId: contact.id, amount: Number(amount), bankAccountId: option.bankAccountId ?? undefined, paymentReference: 'example-sepa' },
+    { contactId: contact.id, amount: Number(amount), sourceAccount, bankAccountId: option.bankAccountId, paymentReference: 'example-sepa' },
     { quote: { maxFeeAmount: amount } },
     { deadlineMs: 30_000 },
   );
-  console.log('payout', quote.quoteId, receipt.status, `${quote.toAmount} ${quote.toCurrency}`);
+  console.log('payout', quote.quoteId, receipt.status, `${quote.toAmount} ${quote.toCurrency}`, 'from', sourceAccount);
   if (hevn.environment.name !== 'sandbox') return;
   await own.sandbox.payoutStatus(quote.quoteId, { status: outcome as 'settled' | 'refunded' | 'failed' });
   const final = await pollUntil(

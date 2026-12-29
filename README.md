@@ -154,8 +154,41 @@ await hevn.own.payouts.send({ contactId: 'ct_ardenne', amount: 40, sourceAccount
   reads itself.
 - Under dual approval, sign a payout a person approved with `options.proposalId`. A payout the account files for
   approval instead returns `receipt.status: 'proposed'` and signs nothing.
-- `payouts.estimate` prices a bank payout first (`/payouts/quote/dry_run`), and `payouts.capabilities(contactId)` lists
+- `payouts.quote` prices a payout to a contact before anything is submitted, and `payouts.capabilities(contactId)` lists
   the routes a contact can be paid by.
+
+### The bank account of a payout
+
+A payout to a bank contact goes through a bank account of the account that pays. Take `sourceAccount` and
+`bankAccountId` from the same option, as [`bank-payout.ts`](examples/own-account/bank-payout.ts) does:
+
+```ts
+const { options } = await hevn.own.payouts.capabilities('ct_3K9…', { amount: 250 });
+const option = options.find((candidate) => candidate.available && candidate.bankAccountId);
+if (!option?.bankAccountId || !option.sourceAccounts?.length) throw new Error('No route to this contact yet');
+await hevn.own.payouts.send({
+  contactId: 'ct_3K9…',
+  amount: 250, // in the currency of the account that pays
+  sourceAccount: option.sourceAccounts[0],
+  bankAccountId: option.bankAccountId,
+});
+```
+
+`sourceAccount` defaults to `USDC`, while a new US bank account usually belongs to `RD` and a new European one to
+`EURC`. With several options, pick the one whose `sourceAccounts` names the account that holds the money. If none does,
+move the money first with `swaps.send({ fromToken: 'USDC', toToken: 'EURC', amount })`.
+
+`payouts.quote`, and so `book` and `send`, refuse a payout that breaks the rule. Handle the refusal by `error.code`:
+
+| Refusal                        | When                                                                               | `details`                                                          |
+| ------------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| `409 payout_bank_mismatch`     | The bank account belongs to another account                                        | `sourceAccount`, `ownerAccount`, `ownerAccountId`, `bankAccountId` |
+| `409 payout_currency_mismatch` | The bank account of an external account does not hold the payout currency          | `bankCurrency`, `payoutCurrency`, `bankAccountId`                  |
+| `400 funding_mode_unsupported` | `fundingMode: 'deposit'`. Leave the field out: payouts are funded from the balance |                                                                    |
+
+`ownerAccount` is `USDC`, `EURC`, `RD`, `FDIC_USD` or `FDIC_EUR`. For a bank account of a sub or external account it is
+`null`, and `ownerAccountId` holds the id. A payout from an `FDIC_USD` or `FDIC_EUR` balance is quoted with
+`sourceAccount: 'USDC'` and the bank account that holds the balance.
 
 ## What every account takes
 
@@ -169,7 +202,7 @@ The same calls on `hevn.own`, `hevn.connect.client(…)`, `hevn.clients.client(�
 | `contacts`     | `create`, `list({ limit, offset })`, `all()`, `get`, `update`, `remove`, `validate`, `capabilities`      |
 | `banks`        | `list()`, `open({ product, accountId? })`, `products()`, `requests()`, `depositRate(rail)`               |
 | `payins`       | `capabilities`, `quote`, `submit`, `status`, `cancel`, `pending`                                         |
-| `payouts`      | `capabilities`, `estimate`, `quote`, `submit`, `status`, `funding`, `cancel`, `book`, `fromWallet`       |
+| `payouts`      | `capabilities`, `quote`, `submit`, `status`, `funding`, `cancel`, `book`, `fromWallet`                   |
 | `transactions` | `list({ limit, offset, accountId? })`, `get`, `status(quoteId)`, `update`, `sync`, `export(query, file)` |
 | `accounts`     | `list()`, `get(id)`, `register({ chain, address, label? })`, `archive(id)`                               |
 | `approvals`    | `request({ quoteId })`, `list`, `get`, `cancel`: transfer requests a person approves                     |
@@ -250,7 +283,7 @@ from the typed data. That a deposit address belongs to the payee is HEVN's word.
 | `hevn.externalWallets`, `ExternalWalletClient`        | Removed by the API. External accounts stay: `accounts.register`, `payouts.fromWallet` |
 | `IntegratorAccount`                                   | `OwnAccount` (`hevn.own`)                                                             |
 | `payouts.create`, `payouts.get`, `payouts.confirm`    | `payouts.quote` + `payouts.submit`, `payouts.status`, signing through `/signing/*`    |
-| `payouts.preview(rail, amount)`                       | `payouts.estimate({ amount, rail })`                                                  |
+| `payouts.preview(rail, amount)`                       | `payouts.quote({ contactId, amount, bankAccountId })`                                 |
 | `payouts.book(…, { idempotencyKey })` → `Payout`      | `payouts.book(input)` → `{ quote, submission }`                                       |
 | `connect.session({ action: 'sign', payoutId })`       | `payouts.signSession(quoteId, redirectUri)`; `payoutId` is the bare quote id          |
 | `swaps.preview`, `swaps.get`                          | `swaps.quote`, `swaps.status`                                                         |
@@ -264,6 +297,7 @@ from the typed data. That a deposit address belongs to the payee is HEVN's word.
 | `payins.create`, `payins.instructions`, `payins.get`  | `payins.quote`, `payins.submit`, `payins.status`                                      |
 | `transactions.summary`, escrow actions                | Removed by the API; `escrow.create` opens a draft, the app signs its actions          |
 | `transactions.list` → `{ items, nextCursor }`         | `{ transactions, total }`, offset paging                                              |
+| `payouts.estimate` (0.2 before the API removed it)    | `payouts.quote({ contactId, amount, bankAccountId })`                                 |
 | refusal codes `challenge_mismatch`, `escrow_mismatch` | gone; `unsupported_mode` is new                                                       |
 | `HevnApiError` (`status`, `code`, `details`)          | adds `requestId`, `fields`, `retryable`                                               |
 
@@ -326,7 +360,7 @@ Each example is a short script for one job. `<own|cl_…>` is your own account, 
 | **`examples/own-account/`**                                               | Your main wallet, signed with the signing key                                          |
 | `payout.ts <contactId> <amount> [0xrecipient]`                            | Pays a contact, checking the debit before signing                                      |
 | `sandbox-transfer.ts <0xaddress> [amount]`                                | Tops the wallet up from the faucet, then pays an address on Base                       |
-| `bank-payout.ts [amount] [settled\|refunded\|failed]`                     | Saves a SEPA beneficiary, prices it, pays it and moves the bank side (sandbox)         |
+| `bank-payout.ts [amount] [settled\|refunded\|failed]`                     | Saves a SEPA beneficiary, pays it from the bank's own account, settles it (sandbox)    |
 | `payroll.ts <run-id> [amount]`                                            | Pays two contractors; driving the same run again never pays twice                      |
 | `swap.ts [from] [to] [amount]`                                            | Quotes and books a swap between tokens of the main wallet                              |
 | `approval.ts <contactId> <amount>`                                        | Files a payout as a transfer request for a person to approve, signing nothing          |

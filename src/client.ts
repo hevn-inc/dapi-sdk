@@ -29,8 +29,6 @@ import type {
   PayinQuoteInput,
   PayinStatus,
   PayinSubmission,
-  PayoutEstimate,
-  PayoutEstimateInput,
   PayoutFunding,
   PayoutInput,
   PayoutQuote,
@@ -396,10 +394,6 @@ export class Payouts<Account extends HevnAccount = HevnAccount> {
 
   capabilities<T = ContactCapabilities>(contactId: string, options: { amount?: MoneyAmount; sourceAccount?: SourceAccount } = {}): Promise<T> {
     return this.account.post<T>('/payouts/recipient/capabilities', { contactId, ...options });
-  }
-
-  estimate<T = PayoutEstimate>(input: PayoutEstimateInput): Promise<T> {
-    return this.account.post<T>('/payouts/quote/dry_run', input);
   }
 
   quote<T = PayoutQuote>(input: PayoutQuoteInput): Promise<T> {

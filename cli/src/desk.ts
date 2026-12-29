@@ -77,13 +77,6 @@ export interface RouteOption extends CapabilityOption {
   blockers?: { code: string; message?: string }[];
 }
 
-export interface Estimate {
-  feeAmount: string | null;
-  fixedFee: string | null;
-  toAmount: string;
-  toCurrency: string;
-}
-
 export interface BankRoute {
   bankId: string;
   label: string;
@@ -104,7 +97,7 @@ export type TransferRequest =
 
 export type Transfer =
   | (Extract<TransferRequest, { kind: 'move' }> & { quote: SwapQuote })
-  | (Extract<TransferRequest, { kind: 'payout' }> & { estimate?: Estimate });
+  | (Extract<TransferRequest, { kind: 'payout' }> & { quote: PayoutQuote });
 
 export interface Order {
   transfer: Transfer;
@@ -162,8 +155,8 @@ export class Failure {
     signing_key_signature_required: () => 'This payment needs a signature from your signing key',
     signing_key_refused: () => 'HEVN refused the signing key: it is removed, unknown, or this machine is not on its allowed IPs',
     signer_not_attached: () => 'Signing keys cannot sign payouts yet: enable them under Settings → Agent Controls → Signing keys',
-    quote_expired: () => 'The price expired before it was signed; price it again',
-    payout_bank_mismatch: () => 'That bank account was opened on another of your accounts and cannot pay from this one',
+    quote_expired: () => 'The price expired before it was signed',
+    payout_bank_mismatch: () => 'That bank account belongs to another of your accounts and cannot pay from this one',
     sandbox_faucet_balance_too_high: (details) =>
       `The faucet tops up only while your accounts hold less than ${details.threshold ?? 1} ${details.token ?? 'of the token'} together`,
     insufficient_scope: (details) => `The API key lacks ${String(details.missingScopes ?? 'a scope')}`,
@@ -252,10 +245,6 @@ export class Desk {
     return transfer.source.kind === 'sub' || Desk.paysTo(transfer) !== undefined;
   }
 
-  static fees(estimate: Estimate): string {
-    return Money.sum([estimate.feeAmount ?? '0', estimate.fixedFee ?? '0']);
-  }
-
   static bankLabel(rail: Rail): string {
     return `${rail.product.toUpperCase()} · ${rail.method} · ${rail.currency} · ${rail.id ?? 'not active'}`;
   }
@@ -293,13 +282,7 @@ export class Desk {
           };
       return expect;
     }
-    const { estimate } = transfer;
-    expect.quote = {
-      fromAmount: amount,
-      toCurrency: estimate?.toCurrency,
-      minToAmount: estimate?.toAmount,
-      maxFeeAmount: estimate ? Desk.fees(estimate) : undefined,
-    };
+    expect.quote = { fromAmount: amount, toCurrency: transfer.option?.currency };
     return expect;
   }
 
@@ -481,22 +464,13 @@ export class Desk {
       });
       return { ...request, quote };
     }
-    if (Desk.paysTo(request)) return request;
-    if (!request.option) throw new Error('This recipient has no payment method to price');
-    const estimate = await own.payouts.estimate({
+    const quote = await own.payouts.quote({
+      contactId: request.contact.id,
       amount: Number(request.amount),
-      rail: String(request.option.rail ?? request.option.method),
-      sourceAccount: request.source.kind === 'main' ? (request.source.token as WalletToken) : undefined,
+      sourceAccount: request.source.kind === 'main' ? (request.source.token as WalletToken) : request.source.ref,
+      bankAccountId: request.bank?.bankId || undefined,
     });
-    return {
-      ...request,
-      estimate: {
-        feeAmount: estimate.fee == null ? null : String(estimate.fee),
-        fixedFee: estimate.fixedFee == null ? null : String(estimate.fixedFee),
-        toAmount: String(estimate.amountTo),
-        toCurrency: estimate.currencyTo,
-      },
-    };
+    return { ...request, quote };
   }
 
   static swapInput(transfer: Extract<Transfer, { kind: 'move' }>): SwapQuoteInput {
@@ -516,15 +490,15 @@ export class Desk {
       const input = Desk.swapInput(transfer);
       return { kind: 'move', input, ...(await own.swaps.book(input, expect)) };
     }
-    const { quote, submission } = await own.payouts.book({
-      contactId: transfer.contact.id,
-      amount: Number(transfer.amount),
-      sourceAccount: transfer.source.kind === 'main' ? (transfer.source.token as WalletToken) : transfer.source.ref,
-      bankAccountId: transfer.bank?.bankId || undefined,
+    const { quote, contact } = transfer;
+    if (quote.contactId != null && quote.contactId !== contact.id) {
+      throw new IntentRefused('quote_mismatch', `The quote pays contact ${quote.contactId}, not ${contact.id}.`);
+    }
+    if (expect.quote) verifier.quote(quote, expect.quote);
+    const submission = await own.payouts.submit(quote.quoteId, {
       paymentReference: transfer.paymentReference || undefined,
       purpose: transfer.purpose || undefined,
     });
-    if (expect.quote) verifier.quote(quote, expect.quote);
     return { kind: 'payout', quote, submission };
   }
 

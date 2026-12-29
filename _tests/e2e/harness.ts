@@ -85,20 +85,24 @@ export function micro(amount: string | number | null | undefined): number {
   return Math.round(Number(amount ?? 0) * 1e6);
 }
 
-export async function usdc(account: HevnAccount): Promise<number> {
+export async function held(account: HevnAccount, token: 'USDC' | 'EURC'): Promise<number> {
   const { accounts } = await account.balance();
-  return micro(accounts.find((row) => row.account === 'base_smart_wallet/USDC')?.balance);
+  return micro(accounts.find((row) => row.account === `base_smart_wallet/${token}`)?.balance);
 }
 
-export async function fundOwnWallet(hevn: Hevn, atLeast: number): Promise<void> {
-  if ((await usdc(hevn.own)) >= atLeast * 1e6) return;
+export function usdc(account: HevnAccount): Promise<number> {
+  return held(account, 'USDC');
+}
+
+export async function fundOwnWallet(hevn: Hevn, atLeast: number, token: 'USDC' | 'EURC' = 'USDC'): Promise<void> {
+  if ((await held(hevn.own, token)) >= atLeast * 1e6) return;
   try {
-    await hevn.own.sandbox.faucet({ amount: '1.00', token: 'USDC' }, { idempotencyKey: `e2e-own-${Date.now()}` });
+    await hevn.own.sandbox.faucet({ amount: '1.00', token }, { idempotencyKey: `e2e-own-${token}-${Date.now()}` });
   } catch (error) {
     if (!(error instanceof HevnApiError) || !error.message.includes('faucet')) throw error;
   }
   await pollUntil(
-    () => usdc(hevn.own),
+    () => held(hevn.own, token),
     (seen) => seen >= atLeast * 1e6,
     { firstMs: 2_000, deadlineMs: 120_000 },
   ).catch(() => undefined);
