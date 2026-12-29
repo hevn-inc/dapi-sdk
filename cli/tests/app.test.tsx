@@ -401,9 +401,19 @@ describe('signing through the real SDK', () => {
     const [option] = (await desk.routes(contact, '40')).options;
     const priced = await desk.price({ kind: 'payout', source, contact, amount: '40', option, bank: { bankId: 'bnk_eu', label: 'EU' } });
     assert.ok(priced.kind === 'payout');
-    const received = (estimated: boolean) => new Map(Orders.rows({ ...priced, quote: { ...priced.quote, estimated } })).get('Recipient gets');
-    assert.match(received(true)!, /^about 38\.50 EUR, set by the bank after submit$/);
-    assert.match(received(false)!, /^at least 38\.50 EUR$/);
+    const received = (change: Partial<PayoutQuote>, token = 'USDC') =>
+      Orders.received({ ...priced, source: { ...source, token }, quote: { ...priced.quote, ...change } });
+    assert.equal(received({ estimated: true }), 'about 38.50 EUR, the bank may set the final amount');
+    assert.equal(received({ estimated: false }), 'at least 38.50 EUR');
+    assert.equal(received({ estimated: undefined }), 'about 38.50 EUR, the bank may set the final amount');
+    assert.equal(received({ estimated: undefined }, 'EURC'), 'at least 38.50 EUR');
+    assert.equal(received({ estimated: undefined, toCurrency: 'USD' }, 'RD'), 'at least 38.50 USD');
+    assert.equal(received({ paymentChannel: 'onchain', toCurrency: 'USDC', toAmount: 40 }), '40.00 USDC');
+    assert.equal(received({ estimated: undefined, fromCurrency: 'EUR' }), 'at least 38.50 EUR');
+    const fee = (change: Partial<PayoutQuote>) => Orders.fee({ ...priced, quote: { ...priced.quote, ...change } });
+    assert.equal(fee({ feeAmount: 0, toCurrency: 'USDC', toAmount: 40 }), 'none');
+    assert.equal(fee({ feeAmount: 0, toCurrency: 'USDT', toAmount: 39.7 }), 'included in the amount received');
+    assert.match(fee({ feeAmount: 5e-7 }), /^at most /);
   });
 
   it('refuses a payout quote that differs from the order before submitting it, from every source', async () => {
@@ -441,11 +451,63 @@ describe('signing through the real SDK', () => {
     await stage.toSigning(TO_BANK, '4200.5', [enter, enter]);
     await stage.press(enter);
     await stage.wait(300);
-    assert.match(stage.frame(), /The price expired before it was signed; price it again \(quote_expired, HTTP 410\)/);
+    assert.match(stage.frame(), /The price expired before it was signed \(quote_expired, HTTP 410\)/);
     assert.match(stage.frame(), /✗ Verify and sign\s+nothing was signed/);
     assert.deepEqual([stage.backend.sent('/payouts/quote').length, stage.backend.sent('/signing/payload').length], [1, 0]);
     assert.equal(stage.desk.pending, null);
+    assert.doesNotMatch(stage.frame(), /retry with the same key/);
+    await stage.press('r');
+    assert.equal(stage.backend.sent('/payouts/quote/submit').length, 1);
+    await stage.press('p');
+    await stage.wait(200);
+    assert.match(stage.frame(), /REVIEW · PAY ARDENNE/);
+    assert.match(stage.frame(), /The price is valid until \d\d:\d\d:\d\d UTC/);
+    assert.equal(stage.backend.sent('/payouts/quote').length, 2);
+    await stage.press(enter);
+    await stage.press(enter);
+    await stage.wait(300);
+    const [expired, fresh] = stage.backend.sent('/payouts/quote/submit').map((call) => call.body?.quoteId);
+    assert.notEqual(expired, fresh);
+    assert.equal(stage.backend.sent('/signing/submit').length, 1);
     stage.close();
+  });
+
+  it('never offers a new price once a signature was posted, even when the quote then expires', async () => {
+    const stage = await Stage.open({ start: { section: 'send' }, prepare: (backend) => backend.script.submits.push('drop') });
+    await stage.toSigning(TO_BANK, '4200.5', [enter, enter]);
+    await stage.press(enter);
+    await stage.wait(300);
+    stage.backend.script.prepares.push([410, DemoBackend.refusal('quote_expired', 'This quote expired')]);
+    await stage.press('r');
+    await stage.wait(300);
+    assert.match(stage.frame(), /Outcome unknown/i);
+    assert.doesNotMatch(stage.frame(), /price it again/);
+    await stage.press('p');
+    await stage.wait(200);
+    assert.equal(stage.backend.sent('/payouts/quote').length, 1);
+    stage.close();
+  });
+
+  it('submits the same quote again, with its reference and purpose, when the answer to a submit is lost', async () => {
+    const { desk, backend } = DemoBackend.desk({ now: () => Stage.NOW, confirmDeadlineMs: -1 });
+    const { accounts } = await desk.holdings();
+    const { items } = await desk.contacts();
+    const source = accounts.find((account) => account.ref === 'USDC')!;
+    const contact = items.find((entry) => entry.id === 'ct_ardenne')!;
+    const [option] = (await desk.routes(contact, '40')).options;
+    const bank = { bankId: 'bnk_eu', label: 'EU' };
+    const transfer = await desk.price({ kind: 'payout', source, contact, amount: '40', option, bank, paymentReference: 'INV-7', purpose: 'services' });
+    const order = { transfer, idempotencyKey: 'lost' };
+    backend.script.books.push('lost');
+    assert.equal((await desk.send(order)).outcome, 'unsigned');
+    assert.equal((await desk.send(order)).outcome, 'done');
+    const { quoteId } = transfer.quote;
+    const body = { quoteId, paymentReference: 'INV-7', purpose: 'services' };
+    assert.deepEqual(
+      backend.sent('/payouts/quote/submit').map((call) => call.body),
+      [body, body],
+    );
+    assert.deepEqual([backend.sent('/payouts/quote').length, backend.sent('/signing/submit').length], [1, 1]);
   });
 
   it('rejects any comma visibly, typed or pasted, and stops an amount above the balance', async () => {
@@ -746,7 +808,7 @@ describe('rules and helpers', () => {
       debit: { token: 'USDC', from: DemoBackend.WALLET, address: undefined },
       intent: { smartWallet: DemoBackend.WALLET },
       allow: undefined,
-      quote: { fromAmount: '5', toCurrency: 'EUR', minToAmount: 3.5, maxFeeAmount: 1.5 },
+      quote: { fromAmount: '5', toCurrency: 'EUR' },
     });
     assert.deepEqual(Desk.expectation({ kind: 'move', source: main, destination: row('EURC', 'main', 'EURC', DemoBackend.WALLET), amount: '5', quote }).quote, {
       fromAmount: '5',

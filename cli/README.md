@@ -93,11 +93,11 @@ Keys: digits, `Tab` / `Shift+Tab` and `←` `→` switch sections, `↑` `↓` m
 
 Money can leave from the main account (USDC, EURC, RD) or from a sub account. The signing
 prompt shows the source account and its address, the destination in full (address, or IBAN / account number
-and the recipient id), the amount and token, the fee ceiling and the minimum received. `Esc` cancels and
+and the recipient id), the amount and token, the fee and what the recipient gets. `Esc` cancels and
 nothing is sent. In the sandbox `Enter` signs, half a second after the prompt opens; in production you press
 `y`, or type the amount when an exact debit cannot be guaranteed.
 
-Signing goes through `own.payouts.send` and `own.swaps.send` of the SDK with an expectation built from what
+Signing goes through the SDK (`own.payouts.quote`, `submit` and `fund`, `own.swaps.book` and `fund`) with an expectation built from what
 you typed and what the prompt showed:
 
 - **An exact debit** is the only accepted answer for a payment from a sub account, a move between your
@@ -106,7 +106,7 @@ you typed and what the prompt showed:
   refused and nothing is signed.
 - **Other payments from the main account** (a bank payout, a swap, another network) may be answered with an
   order bound to your main account. The SDK then checks that the order is bound to your wallet and that the
-  quote matches the typed amount, the fee ceiling and the minimum received shown. The amount is as quoted by
+  quote matches the typed amount. The amount is as quoted by
   HEVN and is not re-derived from what is signed. The prompt says so, and the receipt shows how the payment
   was signed.
 - A payout is priced with a real quote before the review, and that same quote is what gets submitted after you
@@ -117,8 +117,9 @@ you typed and what the prompt showed:
   with several you pick, and it is shown in the review and in the prompt as "Paid through". With none, the wizard
   stops before the review and offers to request bank details for that account in Deposit. On-chain payouts and
   moves need no bank account. A bank account with its own USD or EUR balance is listed under the main USDC account.
-- A quote whose terms differ from what you approved (amount, recipient, currency, fee ceiling, minimum received)
-  is refused before anything is submitted or signed.
+- A payout quote for another amount or currency than you asked for is refused before anything is submitted or
+  signed. Its fee and the amount received are HEVN's price: you confirm them on the review, and nothing compares
+  them with a second price. When the bank may still change the amount received, the review says "about".
 - When your account needs a second approver, HEVN files the payment as a transfer request instead of asking
   for a signature. The receipt says "not signed: filed as a transfer request", and a person approves it in the
   HEVN app.
@@ -128,7 +129,8 @@ once per order and keeps it; a retry signs that same quote again, and HEVN never
 
 - If the app refuses to sign, or the request is rejected before any signature was posted, the receipt says
   "nothing was signed"; `r` retries the same quote and `Esc` goes back to the review. When the quote of a swap
-  or a move expired, `r` books a fresh one; an expired payout has to be priced again from the recipient step.
+  or a move expired, `r` books a fresh one. An expired payout offers `p` instead, which prices it again and
+  shows a new review, and `Esc` goes back to the recipient. A price is valid for about two minutes.
 - Once a signature was posted for an order, the order is remembered for the session. If no final answer comes
   back, the receipt says the outcome is unknown, and it stays so through any later failure: the only choices
   are `r` (retry the same quote, which cannot pay twice) and `a` (check Activity). A retry that finds the

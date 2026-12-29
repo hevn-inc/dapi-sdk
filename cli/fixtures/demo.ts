@@ -49,7 +49,7 @@ export class DemoBackend {
     quotes: Answer[];
     prepares: Answer[];
     submits: (Answer | 'drop' | 'lost')[];
-    books: Answer[];
+    books: (Answer | 'lost')[];
     mode?: 'deposit_address' | 'message_signature' | 'transaction';
     debitAmount?: string;
     quoteAmount?: string;
@@ -365,7 +365,7 @@ export class DemoBackend {
         feeCurrency: token,
         rate: 1,
         expiresAt: new Date(this.now() + 120_000).toISOString(),
-        contactId: body.contactId ?? null,
+        estimated: false,
         depositAddress: null,
         depositToken: token,
         recipientAddress: contact?.crypto?.address ?? null,
@@ -376,10 +376,11 @@ export class DemoBackend {
 
   private submit(call: DemoCall): Answer {
     const scripted = this.script.books.shift();
-    if (scripted) return scripted;
+    if (scripted && scripted !== 'lost') return scripted;
     const payment = this.payments.get(String(call.body?.quoteId));
     if (!payment) return [404, DemoBackend.refusal('not_found', 'No such quote')];
     if (payment.status === 'quoted') payment.status = 'submitted';
+    if (scripted === 'lost') throw new TypeError('fetch failed');
     const mode = this.script.mode ?? 'deposit_address';
     return [
       200,

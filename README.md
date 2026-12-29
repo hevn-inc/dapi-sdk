@@ -297,6 +297,7 @@ from the typed data. That a deposit address belongs to the payee is HEVN's word.
 | `payins.create`, `payins.instructions`, `payins.get`  | `payins.quote`, `payins.submit`, `payins.status`                                      |
 | `transactions.summary`, escrow actions                | Removed by the API; `escrow.create` opens a draft, the app signs its actions          |
 | `transactions.list` → `{ items, nextCursor }`         | `{ transactions, total }`, offset paging                                              |
+| `payouts.estimate` (0.2 before the API removed it)    | `payouts.quote({ contactId, amount, bankAccountId })`                                 |
 | refusal codes `challenge_mismatch`, `escrow_mismatch` | gone; `unsupported_mode` is new                                                       |
 | `HevnApiError` (`status`, `code`, `details`)          | adds `requestId`, `fields`, `retryable`                                               |
 

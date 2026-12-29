@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { useEffect, useRef, useState } from 'react';
 import { Box, Text, useAnimation } from 'ink';
-import { Decimal, type Contact } from '@hevn/dapi-sdk';
+import { Decimal, HevnApiError, type Contact, type PayoutQuote } from '@hevn/dapi-sdk';
 
 import { Form, Load, Select, TextInput, Then, useAction, type Choice } from '../controls.tsx';
 import {
@@ -24,6 +24,7 @@ import { Describe, StatusPill } from './shared.tsx';
 
 type Target = { kind: 'account'; account: AccountRow } | { kind: 'contact'; contact: Contact };
 type PayoutRequest = Extract<TransferRequest, { kind: 'payout' }>;
+type PayoutTransfer = Extract<Transfer, { kind: 'payout' }>;
 type Outcome = 'sending' | 'done' | 'unsigned' | 'unknown';
 
 interface Routed {
@@ -96,6 +97,31 @@ export class Orders {
     });
   }
 
+  static unchanged({ quote, source, amount }: PayoutTransfer): boolean {
+    return quote.toCurrency === source.token && Decimal.equal(quote.minToAmount ?? quote.toAmount, amount);
+  }
+
+  static fee(transfer: PayoutTransfer): string {
+    const { feeAmount, feeCurrency } = transfer.quote;
+    if (feeAmount == null) return 'not stated by HEVN';
+    if (Number(feeAmount) !== 0) return `at most ${Money.show(feeAmount)} ${feeCurrency ?? ''}`;
+    return Orders.unchanged(transfer) ? 'none' : 'included in the amount received';
+  }
+
+  static received(transfer: PayoutTransfer): string {
+    const { quote, source, amount } = transfer;
+    const { fromCurrency, toCurrency, estimated } = quote;
+    if (Orders.unchanged(transfer)) return `${Money.show(amount)} ${toCurrency}`;
+    const converts = toCurrency !== fromCurrency && toCurrency !== (source.token === 'EURC' ? 'EUR' : 'USD');
+    if (quote.paymentChannel === 'iban' && (estimated ?? converts))
+      return `about ${Money.show(quote.toAmount)} ${toCurrency}, the bank may set the final amount`;
+    return `at least ${Money.show(quote.minToAmount ?? quote.toAmount)} ${toCurrency}`;
+  }
+
+  static expired(transfer: Transfer, error: unknown): boolean {
+    return transfer.kind === 'payout' && error instanceof HevnApiError && (error.code === 'quote_expired' || error.status === 410);
+  }
+
   static rows(transfer: Transfer): [string, string][] {
     const { source, amount } = transfer;
     const rows: [string, string][] = [
@@ -118,18 +144,10 @@ export class Orders {
         ['At least', `${Money.show(quote.minToAmount ?? quote.toAmount)} ${quote.toCurrency}`],
       ];
     }
-    const { contact, quote } = transfer;
+    const { contact } = transfer;
     rows.push(['To', contact.name], ...Describe.destination(contact).slice(1), ['Amount', `${Money.show(amount)} ${source.token}`]);
     if (transfer.bank) rows.push(['Paid through', transfer.bank.label]);
-    rows.push(
-      ['Fee', quote.feeAmount == null ? 'not stated by HEVN' : `at most ${Money.show(quote.feeAmount)} ${quote.feeCurrency ?? ''}`],
-      [
-        'Recipient gets',
-        quote.estimated
-          ? `about ${Money.show(quote.toAmount)} ${quote.toCurrency}, set by the bank after submit`
-          : `at least ${Money.show(quote.minToAmount ?? quote.toAmount)} ${quote.toCurrency}`,
-      ],
-    );
+    rows.push(['Fee', Orders.fee(transfer)], ['Recipient gets', Orders.received(transfer)]);
     if (transfer.paymentReference) rows.push(['Reference', transfer.paymentReference]);
     if (transfer.purpose) rows.push(['Purpose', transfer.purpose]);
     return rows;
@@ -307,6 +325,7 @@ function Wizard({ accounts, contacts, preset, onDone }: { accounts: AccountRow[]
           resumed={step.resumed}
           onStage={setStage}
           onBack={() => setStep({ at: 'target', source: step.order.transfer.source })}
+          onReprice={() => setStep({ at: 'pricing', request: step.order.transfer })}
           onDone={onDone}
         />
       )}
@@ -381,12 +400,14 @@ function Checkout({
   resumed,
   onStage,
   onBack,
+  onReprice,
   onDone,
 }: {
   order: Order;
   resumed: boolean;
   onStage: (stage: number) => void;
   onBack: () => void;
+  onReprice: () => void;
   onDone: () => void;
 }) {
   const { desk, toast, go, armMs } = useShell();
@@ -403,6 +424,7 @@ function Checkout({
   const posted = desk.signed.has(idempotencyKey);
   const outcome: Outcome = action.phase === 'running' ? 'sending' : result ? result.outcome : posted || resumed ? 'unknown' : 'unsigned';
   const error = result && result.outcome !== 'done' ? result.error : action.phase === 'failed' ? action.error : null;
+  const stale = outcome === 'unsigned' && Orders.expired(transfer, error);
   const tone = desk.production ? 'bad' : 'warn';
   const question = `${desk.production ? `${look.glyph.warn} PRODUCTION, real money · sign with your signing key` : 'Sign with your signing key?'} · ${Orders.title(transfer)}`;
   const guarantee = Orders.guarantee(transfer);
@@ -451,8 +473,18 @@ function Checkout({
   );
   useKeymap(
     [
-      { key: 'r', label: 'retry with the same key', when: outcome === 'unsigned' || outcome === 'unknown', run: action.start },
-      { key: 'escape', label: 'back to review', when: outcome === 'unsigned', run: () => show('review') },
+      { key: 'r', label: 'retry with the same key', when: (outcome === 'unsigned' && !stale) || outcome === 'unknown', run: action.start },
+      { key: 'escape', label: 'back to review', when: outcome === 'unsigned' && !stale, run: () => show('review') },
+      {
+        key: 'p',
+        label: 'price it again',
+        when: stale,
+        run: () => {
+          onStage(3);
+          onReprice();
+        },
+      },
+      { key: 'escape', label: 'back', when: stale, run: onBack },
       { key: 'a', label: 'check Activity', when: outcome === 'unknown', run: () => go('activity') },
       { key: 'enter', label: 'new payment', when: outcome === 'done', run: onDone },
     ],
@@ -509,7 +541,9 @@ function Checkout({
         </Field>
       ))}
       <Box marginTop={1}>
-        <Text dimColor>Nothing has been booked or signed yet. Press Enter to open the signing prompt.</Text>
+        <Text dimColor>
+          {`Nothing has been booked or signed yet.${transfer.kind === 'payout' && transfer.quote.expiresAt ? ` The price is valid until ${transfer.quote.expiresAt.slice(11, 19)} UTC.` : ''} Press Enter to open the signing prompt.`}
+        </Text>
       </Box>
     </Card>
   );

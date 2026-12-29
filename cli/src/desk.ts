@@ -155,7 +155,7 @@ export class Failure {
     signing_key_signature_required: () => 'This payment needs a signature from your signing key',
     signing_key_refused: () => 'HEVN refused the signing key: it is removed, unknown, or this machine is not on its allowed IPs',
     signer_not_attached: () => 'Signing keys cannot sign payouts yet: enable them under Settings → Agent Controls → Signing keys',
-    quote_expired: () => 'The price expired before it was signed; price it again',
+    quote_expired: () => 'The price expired before it was signed',
     payout_bank_mismatch: () => 'That bank account belongs to another of your accounts and cannot pay from this one',
     sandbox_faucet_balance_too_high: (details) =>
       `The faucet tops up only while your accounts hold less than ${details.threshold ?? 1} ${details.token ?? 'of the token'} together`,
@@ -282,13 +282,7 @@ export class Desk {
           };
       return expect;
     }
-    const { quote, option } = transfer;
-    expect.quote = {
-      fromAmount: amount,
-      toCurrency: option?.currency,
-      minToAmount: quote.minToAmount ?? quote.toAmount,
-      maxFeeAmount: quote.feeAmount ?? undefined,
-    };
+    expect.quote = { fromAmount: amount, toCurrency: transfer.option?.currency };
     return expect;
   }
 
