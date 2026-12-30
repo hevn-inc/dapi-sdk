@@ -198,6 +198,22 @@ describe('Hevn requests', () => {
     assert.deepEqual(routes(), ['GET /user', 'GET /user', 'POST /user/contacts', 'GET /user']);
     assert.deepEqual(waits, [60_000]);
   });
+
+  it('gives the wait from the header when the refusal has no details', async () => {
+    const { routes, fetchImpl } = fakeApi({
+      'POST /partner/clients': [
+        () => ({ ...fail(429, 'client_creation_rate_limited')({} as Call), headers: { 'retry-after': '3400' } }),
+        fail(409, 'conflict'),
+      ],
+    });
+    const client = hevn(fetchImpl);
+    await assert.rejects(
+      client.clients.create({ name: 'N', email: 'n@x.io' }),
+      (error: HevnApiError) => error.code === 'client_creation_rate_limited' && error.details.retryAfter === 3_400,
+    );
+    await assert.rejects(client.clients.create({ name: 'N', email: 'n@x.io' }), (error: HevnApiError) => !('retryAfter' in error.details));
+    assert.equal(routes().length, 2);
+  });
 });
 
 describe('own.payouts.send', () => {
