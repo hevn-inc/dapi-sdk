@@ -67,6 +67,7 @@ export class Http {
   static readonly MAX_RETRIES = 5;
   static readonly BACKOFF_MS = 1_000;
   static readonly BACKOFF_CAP_MS = 8_000;
+  static readonly MAX_WAIT_MS = 60_000;
   static readonly TRANSIENT_STATUS = new Set([425, 502, 503, 504]);
 
   readonly environment: Environment;
@@ -112,7 +113,7 @@ export class Http {
         headers: this.headers(options),
         body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       });
-      if (attempt >= this.maxRetries) return response;
+      if (attempt >= this.maxRetries || Http.retryAfter(response) > Http.MAX_WAIT_MS) return response;
       if (response.status === 429) {
         await this.#sleep(Http.retryAfter(response));
       } else if (repeatable && Http.TRANSIENT_STATUS.has(response.status)) {
