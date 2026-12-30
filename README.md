@@ -220,6 +220,9 @@ Every non-2xx answer throws `HevnApiError` with `status`, `code`, `message`, `de
 `x-request-id` or `details.requestId`), `fields` (the `details.fields` of a `422 validation_failed`) and `retryable`.
 
 - `429 rate_limited` is retried on any call, after `Retry-After`.
+- A `Retry-After` longer than 60 seconds is not waited for: the call throws at once, with the wait in seconds in
+  `details.retryAfter`. For example `429 new_people_limited`, a daily limit. `retryable` stays true for `rate_limited`,
+  so wait that long before you repeat the call.
 - `502`, `503`, `504 provider_unavailable` and `425 not_ready` are retried only where a repeat is safe: reads, and
   writes that carry an `Idempotency-Key`.
 - `maxRetries` (default 5) bounds both.

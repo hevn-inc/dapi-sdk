@@ -177,6 +177,43 @@ describe('Hevn requests', () => {
     assert.deepEqual(routes(), ['GET /user', 'GET /user', 'GET /user', 'POST /user/contacts', 'POST /partner/clients', 'POST /partner/clients']);
     assert.equal(waits.length, 3);
   });
+
+  it('waits up to a minute and throws at once when the server asks for longer', async () => {
+    const waits: number[] = [];
+    const sleep = async (ms: number) => void waits.push(ms);
+    const refuse =
+      (status: number, code: string, seconds: number): Handler =>
+      () => ({ ...fail(status, code, { retryAfter: seconds })({} as Call), headers: { 'retry-after': String(seconds) } });
+    const { routes, fetchImpl } = fakeApi({
+      'GET /user': [refuse(429, 'rate_limited', 60), ok({ id: 'u1' }), refuse(503, 'provider_unavailable', 3_600)],
+      'POST /user/contacts': [refuse(429, 'new_people_limited', 86_000)],
+    });
+    const client = hevn(fetchImpl, { sleep });
+    assert.equal((await client.own.profile()).id, 'u1');
+    await assert.rejects(
+      client.own.contacts.create({ name: 'x' }),
+      (error: HevnApiError) => error.code === 'new_people_limited' && error.details.retryAfter === 86_000,
+    );
+    await assert.rejects(client.own.profile(), (error: HevnApiError) => error.status === 503);
+    assert.deepEqual(routes(), ['GET /user', 'GET /user', 'POST /user/contacts', 'GET /user']);
+    assert.deepEqual(waits, [60_000]);
+  });
+
+  it('gives the wait from the header when the refusal has no details', async () => {
+    const { routes, fetchImpl } = fakeApi({
+      'POST /partner/clients': [
+        () => ({ ...fail(429, 'client_creation_rate_limited')({} as Call), headers: { 'retry-after': '3400' } }),
+        fail(409, 'conflict'),
+      ],
+    });
+    const client = hevn(fetchImpl);
+    await assert.rejects(
+      client.clients.create({ name: 'N', email: 'n@x.io' }),
+      (error: HevnApiError) => error.code === 'client_creation_rate_limited' && error.details.retryAfter === 3_400,
+    );
+    await assert.rejects(client.clients.create({ name: 'N', email: 'n@x.io' }), (error: HevnApiError) => !('retryAfter' in error.details));
+    assert.equal(routes().length, 2);
+  });
 });
 
 describe('own.payouts.send', () => {
